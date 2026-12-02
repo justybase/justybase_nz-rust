@@ -2,6 +2,19 @@
 
 All notable changes to `nz_rust` will be documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- Binary `TIMETZ` decoding rendered a stored zero zone as `-00`. Netezza
+  normalises `-00` to `+00` (`'12:34:56-00'::TIMETZ = '12:34:56+00'::TIMETZ`
+  is true), so a zero zone must render as `+00`. Every other offset was
+  already correct.
+
+### Tests
+
+- `types::datetime::tests::timetz_formatting` now pins `+00` for a zero zone.
+
 ## [1.0.0-rc.3] - 2026-11-22
 
 This release supersedes `1.0.0-rc.2`; rc.2 is not republished. It carries the

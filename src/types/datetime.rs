@@ -174,7 +174,11 @@ pub(crate) fn timetz_from_bytes_into(data: &[u8], fld_len: usize, out: &mut Stri
     let zone_seconds = i32::from_le_bytes(data[fld_len - 4..fld_len].try_into().unwrap());
     out.clear();
     append_time_from_8bytes(micros, out);
-    let sign = if zone_seconds < 0 { '+' } else { '-' };
+    // The wire stores the zone as seconds *west* of UTC, so the displayed sign
+    // is the opposite of the stored one. A stored zero is the canonical `+00`:
+    // Netezza normalises `-00` to `+00` (`'12:34:56-00'::TIMETZ =
+    // '12:34:56+00'::TIMETZ` is true), so there is no minus-zero to preserve.
+    let sign = if zone_seconds > 0 { '-' } else { '+' };
     let abs = zone_seconds.unsigned_abs();
     let tz_h = abs / 3600;
     let tz_m = (abs % 3600) / 60;
@@ -344,7 +348,7 @@ mod tests {
         assert_eq!(timetz_from_bytes(&data, 12), "12:01:00+11:25");
 
         data[8..12].copy_from_slice(&0i32.to_le_bytes());
-        assert_eq!(timetz_from_bytes(&data, 12), "12:01:00-00");
+        assert_eq!(timetz_from_bytes(&data, 12), "12:01:00+00");
         data[8..12].copy_from_slice(&30i32.to_le_bytes());
         assert_eq!(timetz_from_bytes(&data, 12), "12:01:00-00:00:30");
     }
