@@ -7,6 +7,10 @@ Pure Rust client driver for IBM Netezza and PureData System for Analytics.
 [![crates.io](https://img.shields.io/crates/v/nz_rust.svg)](https://crates.io/crates/nz_rust)
 [![docs.rs](https://docs.rs/nz_rust/badge.svg)](https://docs.rs/nz_rust)
 
+<p align="center">
+  <a href="https://crates.io/crates/nz_rust"><img src="images/netezza-driver-badge-rust.png" alt="JustyBase Netezza Rust driver" width="480"></a>
+</p>
+
 > [!WARNING]
 > **Preview software through `1.0.0-rc.3`.** The public API is frozen for the
 > `1.0` series and the driver is validated against a real appliance, but the
