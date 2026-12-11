@@ -11,13 +11,12 @@ Pure Rust client driver for IBM Netezza and PureData System for Analytics.
   <a href="https://crates.io/crates/nz_rust"><img src="images/netezza-driver-badge-rust.png" alt="JustyBase Netezza Rust driver" width="480"></a>
 </p>
 
-> [!WARNING]
-> **Preview software through `1.0.0-rc.3`.** The public API is frozen for the
-> `1.0` series and the driver is validated against a real appliance, but the
-> `1.0.0` release is intentionally held until the release candidate has soaked
-> in controlled use. Validate it against your Netezza environment before using
-> it in production, and see [COMPATIBILITY.md](COMPATIBILITY.md) for the
-> supported appliance, encoding, type and API matrix.
+> [!NOTE]
+> **Stable `1.0.0` release.** The public API is frozen for the `1.0` series
+> under semantic versioning and the driver is validated against a real
+> appliance. Validate it against your Netezza environment before using it in
+> production, and see [COMPATIBILITY.md](COMPATIBILITY.md) for the supported
+> appliance, encoding, type and API matrix.
 
 ## What it is
 
@@ -50,16 +49,16 @@ the following areas:
 | Connection pooling | Available | Sync and async pools |
 | Transactions and cancellation | Available | Recreate a connection after an unsynchronized protocol failure |
 | Catalog metadata and DDL | Available | Native async and legacy surfaces; table/view/procedure/synonym reconstruction |
-| Character encoding | Configurable | Latin-1 default for `CHAR`/`VARCHAR`; `NCHAR`/`NVARCHAR` remain UTF-8 |
+| Character encoding | Configurable | Latin-9 (ISO-8859-15) default for `CHAR`/`VARCHAR`; `NCHAR`/`NVARCHAR` remain UTF-8 |
 | Golden wire replay | Available | 15 appliance-captured fixtures in `tests/fixtures/wire` |
 | TLS | Opt-in | Enable the `ssl` feature |
-| Netezza appliance coverage | Release candidate | Validated against `Release 11.2.2.1 [Build 20]`; see [COMPATIBILITY.md](COMPATIBILITY.md) |
+| Netezza appliance coverage | Validated | Validated against `Release 11.2.2.1 [Build 20]`; see [COMPATIBILITY.md](COMPATIBILITY.md) |
 
 The compatibility APIs `query` and `execute_reader` buffer result sets. For
 large results, use `execute_stream` or the async streaming facade described
 below.
 
-The `1.0` public API is frozen from `1.0.0-rc.3` (see [API stability](#api-stability)),
+The `1.0` public API is frozen in `1.0.0` (see [API stability](#api-stability)),
 but the driver does not claim complete coverage of every Netezza server feature.
 Missing or appliance-specific behavior should be reported as an issue with the
 server version, SQL example and a sanitized error or protocol trace.
@@ -87,17 +86,17 @@ server version, SQL example and a sanitized error or protocol trace.
 
 ## 1.0 API and migration
 
-Version `1.0.0-rc.3` freezes the public API for the `1.0` series; `1.0.0`
-follows after the release-candidate soak. Use `Client` for Tokio,
+Version `1.0.0` is the first stable release of the `1.0` series; its public API
+is frozen under semantic versioning. Use `Client` for Tokio,
 `blocking::Client` for synchronous code, `Pool` for Tokio pooling and
 `blocking::Pool` for synchronous pooling. The primary blocking API runs the
 same protocol driver as the Tokio API. Use it outside an existing Tokio
 runtime.
 
-The release candidate consolidates the hardening work since `0.3`:
+Version `1.0.0` consolidates the hardening work since `0.3`:
 
 - Binary `CHAR`, `VARCHAR` and `VAR_FIXED_CHAR` decoding is configurable and
-  defaults to Latin-1; see [Character encoding](#character-encoding).
+  defaults to Latin-9; see [Character encoding](#character-encoding).
 - Native `client.metadata()` covers the catalog surface through DDL
   reconstruction, table sizes, sessions, query history and object search.
 - Binary `INTERVAL` and `TIMETZ` values now render exactly like the server text
@@ -111,7 +110,7 @@ The release candidate consolidates the hardening work since `0.3`:
 - CI runs Linux and cross-platform test jobs, `cargo-deny`, a 70% line-coverage
   gate and `cargo package` / `cargo publish --dry-run`.
 
-See [CHANGELOG.md](CHANGELOG.md) for the complete `1.0.0-rc.3` change list.
+See [CHANGELOG.md](CHANGELOG.md) for the complete `1.0.0` change list.
 
 Public API notes for the `1.0` series:
 
@@ -169,14 +168,14 @@ import legacy items from `nz_rust::compat`; the modern default API is
 `Client`, `blocking::Client`, `Pool` and `blocking::Pool`.
 
 ```toml
-nz_rust = { version = "1.0.0-rc.3", features = ["compat"] }
+nz_rust = { version = "1.0.0", features = ["compat"] }
 ```
 
 For example, change `use nz_rust::NzConnection` to
 `use nz_rust::compat::NzConnection`. Remove the feature after migrating to
 the native client and pool APIs.
 
-See [QUALITY_REPORT.md](QUALITY_REPORT.md) for `1.0.0-rc.3` validation results
+See [QUALITY_REPORT.md](QUALITY_REPORT.md) for `1.0.0` validation results
 and the clearly labelled historical `0.3.0` benchmarks.
 
 ## Installation
@@ -185,7 +184,7 @@ Add the crate from crates.io with:
 
 ```toml
 [dependencies]
-nz_rust = "1.0.0-rc.3"
+nz_rust = "1.0.0"
 ```
 
 When using the workspace checkout:
@@ -199,7 +198,7 @@ TLS support is opt-in:
 
 ```toml
 [dependencies]
-nz_rust = { version = "1.0.0-rc.3", features = ["ssl"] }
+nz_rust = { version = "1.0.0", features = ["ssl"] }
 ```
 
 The default build has no TLS dependency. The `ssl` feature enables Rustls and
@@ -264,22 +263,24 @@ nz://user:password@[2001:db8::10]:5480/JUST_DATA?sslmode=verify-full
 ```
 
 Character encoding for `CHAR`/`VARCHAR` values is selected with the
-`char_varchar_encoding` option (`latin1` by default, `utf8` for UTF-8
-databases); see [Character encoding](#character-encoding).
+`char_varchar_encoding` option (`latin9` by default, `latin1` for LATIN1
+databases and `utf8` for UTF-8 ones); see [Character encoding](#character-encoding).
 
 Do not put credentials in source control. Prefer environment variables or a
 secret manager in applications and CI.
 
 ## Character encoding
 
-Netezza reports a session encoding, but an appliance can still store
-`CHAR`/`VARCHAR` bytes in a different database encoding. The Node driver and
-`nzpy` therefore treat those types as Latin-1 by default, and `nz_rust` does the
-same on the binary (DBOS) result path.
+Netezza reports a session encoding, but the appliance's non-Unicode database
+charset is LATIN9 (ISO-8859-15), not LATIN1. The two codecs differ in eight
+positions and neither rejects the other's bytes, so decoding LATIN9 data as
+LATIN1 silently returns the wrong character (a stored euro reads as the
+currency sign). `nz_rust` therefore follows `nzpy_extended` and defaults to
+Latin-9 on the binary (DBOS) result path.
 
 | Column type and path | Default decoding | How to change it |
 |---|---|---|
-| `CHAR`, `VARCHAR`, `VAR_FIXED_CHAR` (binary) | Latin-1 | `char_varchar_encoding` |
+| `CHAR`, `VARCHAR`, `VAR_FIXED_CHAR` (binary) | Latin-9 (ISO-8859-15) | `char_varchar_encoding` |
 | `CHAR`, `VARCHAR`, `VAR_FIXED_CHAR` (text) | UTF-8 | server text form |
 | `NCHAR`, `NVARCHAR` | UTF-8 | not needed |
 
@@ -289,7 +290,7 @@ Set the encoding in configuration or in a connection string:
 use nz_rust::{CharEncoding, NzConnectionConfig};
 
 let mut config = NzConnectionConfig::new("nz-host", "JUST_DATA", "admin", "secret");
-assert_eq!(config.char_varchar_encoding, CharEncoding::Latin1);
+assert_eq!(config.char_varchar_encoding, CharEncoding::Latin9);
 config.char_varchar_encoding = CharEncoding::Utf8;
 
 let parsed = nz_rust::parse_connection_string(
@@ -299,13 +300,15 @@ assert_eq!(parsed.char_varchar_encoding, CharEncoding::Utf8);
 # Ok::<(), nz_rust::NzError>(())
 ```
 
-Use `CharEncoding::Latin1` when the database stores ISO-8859-1/CP1250-style
-single-byte text and `CharEncoding::Utf8` when it truly stores UTF-8.
-Characters outside Latin-1 (for example Polish `ł` or `ą`) cannot be recovered
-from a `VARCHAR` Latin-1 payload; store them in `NVARCHAR`.
+Use `CharEncoding::Latin1` (`char_varchar_encoding=latin`) when the database
+really stores ISO-8859-1 single-byte text and `CharEncoding::Utf8` when it truly
+stores UTF-8. Setting `utf8` does not change what the server stored: on a
+LATIN9 database the server substitutes `?` when non-ASCII text (Polish,
+Cyrillic, CJK, emoji) is cast into a `VARCHAR` column regardless of the client
+setting. Store those characters in `NVARCHAR` instead.
 
 `try_get_raw_typed::<_, &str>` borrows ASCII text without copying but returns an
-error for non-ASCII Latin-1 data, because a borrowed `&str` cannot hold a
+error for non-ASCII single-byte data, because a borrowed `&str` cannot hold a
 transcoded value. Use `String`, `try_get` or `try_values()` for those columns.
 The full encoding and type matrix is in [COMPATIBILITY.md](COMPATIBILITY.md).
 
@@ -597,7 +600,7 @@ be safely synchronized.
 - The simple-query protocol performs client-side parameter substitution; it is
   not a server-side prepared-statement API.
 - Performance depends on the appliance, network, query shape and value types.
-  No universal benchmark claim is made for this preview release.
+  No universal benchmark claim is made for this release.
 
 ## Cross-driver conformance tests
 
@@ -635,7 +638,7 @@ cargo llvm-cov --all-features --locked --summary-only
 
 CI enforces formatting, Clippy and rustdoc with warnings denied, the
 appliance-independent suite, the `cargo-deny` advisories/licenses/bans/sources
-policy in `deny.toml`, and a 70% line-coverage floor. The `1.0.0-rc.3`
+policy in `deny.toml`, and a 70% line-coverage floor. The `1.0.0`
 validation run measured 72.18% line coverage (63.95% regions, 74.14%
 functions). The `chrono` advisory exception is documented in `deny.toml`.
 
@@ -664,10 +667,10 @@ scripts/test-live-matrix.sh --require-two
 ```
 
 The report is written to `target/live-matrix/report.txt`; credentials are read
-only from the environment and are never written there. For `1.0.0-rc.3` the
+only from the environment and are never written there. For `1.0.0` the
 matrix passed on both configured appliances, and the full live suites passed on
 each (13 `live_qualification` + 14 `live_driver` + 47 `live_integration` tests
-per appliance). A two-appliance matrix run is required before tagging `1.0.0`
+per appliance). A two-appliance matrix run was completed before tagging `1.0.0`
 and recommended for every appliance patch level. The exact support matrix and
 semver policy are in [COMPATIBILITY.md](COMPATIBILITY.md).
 
@@ -757,21 +760,22 @@ private connection details.
 - The crate does not impose `chrono` or `time`; it uses `rust_decimal` for
   exact NUMERIC values within its fixed-width range and retains a string
   fallback for wider Netezza values.
-- `CHAR`/`VARCHAR` binary bytes default to Latin-1; use
-  `char_varchar_encoding=utf8` or `CharEncoding::Utf8` for UTF-8 databases.
-  Store characters outside Latin-1 in `NVARCHAR`.
+- `CHAR`/`VARCHAR` binary bytes default to Latin-9; use
+  `char_varchar_encoding=latin` for a LATIN1 database or
+  `char_varchar_encoding=utf8` / `CharEncoding::Utf8` for UTF-8 databases.
+  Store characters outside the database charset in `NVARCHAR`.
 - On Netezza 11.2 some errors arrive as legacy raw text without SQLSTATE;
   `NzDatabaseError.raw` keeps the original message.
 
 ## API stability
 
-The `1.0.0-rc.3` release freezes the public API for the `1.0` series:
+The `1.0.0` release establishes the stable public API for the `1.0` series:
 
 - `1.0.x` releases contain bug, security and documentation fixes only.
 - `1.x.0` releases may add public items, trait implementations, feature flags
   and enum variants; breaking changes require `2.0.0`.
-- `1.0.0-rc.N` releases may still correct API mistakes before `1.0.0`; pin the
-  exact prerelease while evaluating.
+- The `1.0.0-rc.N` candidates are superseded by `1.0.0`; use `1.0.0` or later
+  for production.
 - The minimum supported Rust version is `1.87`; raising it is a minor release
   and is documented in `CHANGELOG.md`.
 - Internal wire modules (`messages`, `buffer`, `handshake`, `tuple_desc`) are

@@ -548,7 +548,12 @@ async fn live_native_regressions_long_text_exact_numeric_parameters_and_pool_dro
     let client = nz_rust::Client::connect(&config).await.unwrap();
     let rows = client.query("SELECT repeat('x',40000)::VARCHAR(64000) AS v, 'ABC'::CHAR(10) AS c, 99999999999999999999999999999999999999::NUMERIC(38,0) AS n, 123::INTEGER AS i FROM JUST_DATA..FACTPRODUCTINVENTORY LIMIT 1", &[]).await.unwrap();
     assert_eq!(rows[0].try_get::<_, String>(0).unwrap().len(), 40000);
-    assert_eq!(rows[0].try_get_raw_typed::<_, &str>(1).unwrap(), "ABC");
+    // CHAR(n) is blank-padded by the server and the padding is part of the
+    // value, matching the eager decoder and the vendor driver.
+    assert_eq!(
+        rows[0].try_get_raw_typed::<_, &str>(1).unwrap(),
+        "ABC       "
+    );
     assert_eq!(
         rows[0]
             .try_get::<_, nz_rust::NzNumeric>(2)

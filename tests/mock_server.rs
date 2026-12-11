@@ -696,6 +696,137 @@ fn streaming_sink_abort_cancels_and_preserves_same_session() {
 }
 
 #[test]
+fn aborted_transaction_block_rejects_ignored_statements_and_commit() {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("skipping TCP mock: loopback listeners are unavailable: {error}");
+            return;
+        }
+        Err(error) => panic!("cannot bind TCP mock: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut main, _) = listener.accept().unwrap();
+        main.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        serve_handshake(&mut main);
+
+        assert_eq!(read_query(&mut main), "BEGIN");
+        send_message(&mut main, b'C', b"BEGIN\0");
+        send_ready(&mut main);
+
+        assert_eq!(read_query(&mut main), "INSERT INTO t VALUES (1)");
+        send_message(&mut main, b'E', b"SError\0C40001\0Mdeadlock detected\0\0");
+        send_ready(&mut main);
+
+        // Netezza ignores every statement in an aborted block and reports it
+        // with this CommandComplete tag rather than an ErrorResponse.
+        assert_eq!(read_query(&mut main), "INSERT INTO t VALUES (2)");
+        send_message(&mut main, b'C', b"*ABORT STATE*\0");
+        send_ready(&mut main);
+
+        assert_eq!(read_query(&mut main), "COMMIT");
+        send_message(&mut main, b'C', b"COMMIT\0");
+        send_ready(&mut main);
+
+        assert_eq!(read_query(&mut main), "SELECT after");
+        send_select_response(&mut main);
+    });
+
+    let mut connection = NzConnection::connect(&mock_config(addr.port())).unwrap();
+    connection.execute_values("BEGIN", &[]).unwrap();
+    assert!(connection.in_transaction());
+    assert!(connection
+        .execute_values("INSERT INTO t VALUES (1)", &[])
+        .is_err());
+
+    let error = connection
+        .execute_values("INSERT INTO t VALUES (2)", &[])
+        .unwrap_err();
+    assert!(format!("{error}").contains("aborted"), "{error}");
+    assert!(
+        connection.in_transaction(),
+        "the failed block must still be rolled back"
+    );
+
+    let error = connection.execute_values("COMMIT", &[]).unwrap_err();
+    assert!(
+        format!("{error}").contains("no changes were saved"),
+        "{error}"
+    );
+    assert!(!connection.in_transaction());
+
+    assert_eq!(
+        connection.query("SELECT after", &[]).unwrap().row_count(),
+        1
+    );
+    connection.close();
+    server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_aborted_transaction_block_rejects_ignored_statements_and_commit() {
+    let listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("skipping TCP mock: loopback listeners are unavailable: {error}");
+            return;
+        }
+        Err(error) => panic!("cannot bind TCP mock: {error}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut main, _) = listener.accept().unwrap();
+        main.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        serve_handshake(&mut main);
+        for sql in [
+            "BEGIN",
+            "INSERT INTO t VALUES (1)",
+            "INSERT INTO t VALUES (2)",
+            "COMMIT",
+        ] {
+            assert_eq!(read_query(&mut main), sql);
+            if sql == "INSERT INTO t VALUES (1)" {
+                send_message(&mut main, b'E', b"SError\0C40001\0Mdeadlock detected\0\0");
+            } else if sql == "INSERT INTO t VALUES (2)" {
+                send_message(&mut main, b'C', b"*ABORT STATE*\0");
+            } else {
+                send_message(&mut main, b'C', format!("{sql}\0").as_bytes());
+            }
+            send_ready(&mut main);
+        }
+        assert_eq!(read_query(&mut main), "SELECT after");
+        send_select_response(&mut main);
+    });
+
+    let client = nz_rust::Client::connect(&mock_config(addr.port()))
+        .await
+        .unwrap();
+    client.batch_execute("BEGIN").await.unwrap();
+    assert!(client
+        .batch_execute("INSERT INTO t VALUES (1)")
+        .await
+        .is_err());
+    let error = client
+        .batch_execute("INSERT INTO t VALUES (2)")
+        .await
+        .unwrap_err();
+    assert!(format!("{error}").contains("aborted"), "{error}");
+    assert!(client.in_transaction());
+    let error = client.batch_execute("COMMIT").await.unwrap_err();
+    assert!(
+        format!("{error}").contains("no changes were saved"),
+        "{error}"
+    );
+    assert!(!client.in_transaction());
+    assert_eq!(client.query("SELECT after", &[]).await.unwrap().len(), 1);
+    client.close().await.unwrap();
+    server.join().unwrap();
+}
+
+#[test]
 fn only_secure_session_rejects_plaintext_downgrade() {
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(listener) => listener,

@@ -554,7 +554,14 @@ fn conn_secure_session(
             }
             Ok(false)
         }
-        b'S' => Ok(true),
+        b'S' => {
+            if level == SecurityLevel::OnlyUnsecuredSession {
+                return Err(NzError::Protocol(
+                    "Server requested TLS, but OnlyUnsecuredSession was requested.".into(),
+                ));
+            }
+            Ok(true)
+        }
         MSG_ERROR_RESPONSE => Err(throw_backend_error(stream, buffer, "secureSessionError")),
         _ => Err(NzError::Protocol(
             "Handshake: unknown secure-session response".into(),

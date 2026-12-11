@@ -22,7 +22,10 @@
 
 use crate::config::{NzConnectionConfig, SecurityLevel};
 use crate::connection::{QueryResult, Row, RowArena, RowMetadata};
-use crate::error::{parse_backend_error_fields, validate_protocol_length, NzError, NzResult};
+use crate::error::{
+    parse_backend_error_fields, parse_notice_message, validate_protocol_length, NzDatabaseError,
+    NzError, NzResult,
+};
 use crate::handshake_common;
 use crate::messages::{code, parse_command_complete_rows};
 use crate::params::SqlTemplate;
@@ -159,7 +162,11 @@ struct Control {
 impl Control {
     async fn interrupted(&self, generation: u64) {
         loop {
-            let changed = self.changed.notified();
+            // Register interest before reading the flags. Without `enable`, a
+            // `notify_waiters()` between the check and the first poll is lost
+            // and the waiter sleeps until an unrelated notification.
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
             if self.closing.load(Ordering::Acquire)
                 || self.cancelled.load(Ordering::Acquire) == generation
             {
@@ -869,7 +876,8 @@ impl Client {
             guard = self.session.clone().lock_owned() => Ok(Some(guard)),
             _ = async {
                 loop {
-                    let finished = self.control.finished.notified();
+                    let mut finished = std::pin::pin!(self.control.finished.notified());
+                    finished.as_mut().enable();
                     if self.is_closed() { break; }
                     finished.await;
                 }
@@ -1257,7 +1265,8 @@ impl Client {
         self.control.closing.store(true, Ordering::Release);
         self.control.changed.notify_waiters();
         loop {
-            let finished = self.control.finished.notified();
+            let mut finished = std::pin::pin!(self.control.finished.notified());
+            finished.as_mut().enable();
             if self.is_closed() {
                 return Ok(());
             }
@@ -1588,6 +1597,9 @@ struct AsyncSession {
     export_file: Option<File>,
     import_source: Option<(String, crate::connection::ImportSource)>,
     transaction: bool,
+    /// An error aborted the explicit block: Netezza ignores later statements
+    /// and `COMMIT` only ends the block. Both must be reported as errors.
+    transaction_failed: bool,
     /// Set when the last statement failed only because a value could not be
     /// decoded: the response was fully consumed, so the session is reusable.
     decode_error_synced: bool,
@@ -1616,6 +1628,7 @@ impl AsyncSession {
             export_file: None,
             import_source: None,
             transaction: false,
+            transaction_failed: false,
             decode_error_synced: false,
         };
         tokio::time::timeout_at(deadline, session.handshake())
@@ -2188,6 +2201,34 @@ impl AsyncSession {
                     )? as usize;
                     let data = self.read_bytes(len).await?;
                     let text = String::from_utf8_lossy(&data);
+                    let tag = text.trim_matches('\0').trim();
+                    let mut aborted = false;
+                    if tag.starts_with("*ABORT STATE*") {
+                        // The statement was ignored by an aborted block.
+                        self.transaction = true;
+                        self.transaction_failed = true;
+                        aborted = true;
+                    } else if let Some(command) = tag.split_whitespace().next() {
+                        if command == "BEGIN" {
+                            self.transaction_failed = false;
+                        } else if command == "COMMIT" || command == "ROLLBACK" {
+                            aborted = command == "COMMIT" && self.transaction_failed;
+                            self.transaction_failed = false;
+                        }
+                    }
+                    if aborted && error.is_none() {
+                        let message = if tag.starts_with("*ABORT STATE*") {
+                            "current transaction is aborted by an earlier error; the statement was ignored. Issue ROLLBACK to end the transaction."
+                        } else {
+                            "the transaction was aborted by an earlier error; COMMIT rolled it back and no changes were saved"
+                        };
+                        error = Some(NzError::Database(Box::new(NzDatabaseError {
+                            severity: Some("ERROR".into()),
+                            code: Some("25P02".into()),
+                            message: message.into(),
+                            ..Default::default()
+                        })));
+                    }
                     match crate::messages::parse_transaction_state(text.trim_end_matches('\0')).0 {
                         crate::messages::TransactionState::Opened => self.transaction = true,
                         crate::messages::TransactionState::Closed => self.transaction = false,
@@ -2232,7 +2273,7 @@ impl AsyncSession {
                         validate_protocol_length(self.read_i32().await?, "noticePayload", true)?
                             as usize;
                     let data = self.read_bytes(len).await?;
-                    let message = parse_backend_error_fields(&data).message;
+                    let message = parse_notice_message(&data);
                     if !message.is_empty() {
                         if let Some(history) = stream_notices {
                             if let Ok(mut history) = history.lock() {
@@ -2255,6 +2296,11 @@ impl AsyncSession {
                     // ERROR_RESPONSE is followed by ReadyForQuery.  Keep
                     // reading so a normal SQL error cannot poison the next
                     // request on this session.
+                    if self.transaction {
+                        // Netezza aborts the whole block; later statements
+                        // are ignored until ROLLBACK.
+                        self.transaction_failed = true;
+                    }
                     if error.is_none() {
                         error = Some(NzError::Database(Box::new(parse_backend_error_fields(
                             &data,

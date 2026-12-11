@@ -300,7 +300,14 @@ fn dollar_tag(rest: &str) -> Option<String> {
     if bytes.first() != Some(&b'$') {
         return None;
     }
+    // Identifier rules: `$1` is a positional parameter, not the tag `$1$`.
+    // Later digits are legal (`$a1$`), so only the first character is special.
     let mut i = 1;
+    if bytes.get(i) != Some(&b'$')
+        && !matches!(bytes.get(i), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+    {
+        return None;
+    }
     while i < bytes.len() {
         match bytes[i] {
             b'$' => return Some(rest[..=i].to_string()),

@@ -30,17 +30,19 @@
 //! [COMPATIBILITY.md](https://github.com/justybase/justybase_nz-rust/blob/main/COMPATIBILITY.md)
 //! records the supported appliance, type, encoding and feature matrix.
 //!
-//! `1.0.0-rc.3` freezes the public API for the `1.0` series; `1.0.0` follows
-//! after the release-candidate soak. The crate forbids unsafe code and warns
+//! `1.0.0` is the first stable release of the `1.0` series; its public API is
+//! frozen under semantic versioning. The crate forbids unsafe code and warns
 //! on undocumented public items.
 //!
 //! # Character encoding
 //!
 //! `CHAR`, `VARCHAR` and `VAR_FIXED_CHAR` values on the binary path decode as
-//! Latin-1 by default. Set [`CharEncoding::Utf8`] through
+//! Latin-9 (ISO-8859-15), the Netezza database charset, by default. Use
+//! [`CharEncoding::Latin1`] through
 //! [`NzConnectionConfig::char_varchar_encoding`] (or the
-//! `char_varchar_encoding=utf8` connection-string option) when the database
-//! stores UTF-8. `NCHAR`/`NVARCHAR` and the text result path are always UTF-8.
+//! `char_varchar_encoding=latin` connection-string option) for a LATIN1 database,
+//! or [`CharEncoding::Utf8`] when it stores UTF-8. `NCHAR`/`NVARCHAR` and the
+//! text result path are always UTF-8.
 //!
 //! Use [`Client`] in Tokio applications, [`blocking::Client`] in synchronous
 //! code, and [`Pool`] or [`blocking::Pool`] when connections should be reused.

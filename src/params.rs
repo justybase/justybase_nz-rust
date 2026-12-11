@@ -572,13 +572,20 @@ fn dollar_tag_str(rest: &str) -> Option<String> {
     if bytes.first() != Some(&b'$') {
         return None;
     }
+    // PostgreSQL tags follow identifier rules: the first character after the
+    // opening `$` is a letter or underscore (or the tag is empty, `$$`), and
+    // later characters may also be digits. `$1` is a positional parameter, so
+    // a leading digit is never a tag.
     let mut i = 1;
+    if bytes.get(i) != Some(&b'$')
+        && !matches!(bytes.get(i), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+    {
+        return None;
+    }
     while i < bytes.len() {
         match bytes[i] {
             b'$' => return Some(rest[..=i].to_string()),
-            b'A'..=b'Z' | b'a'..=b'z' | b'_' => i += 1,
-            // A numeric suffix is a parameter, not a tag.
-            b'0'..=b'9' => return None,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' => i += 1,
             _ => return None,
         }
     }
@@ -754,6 +761,22 @@ mod tests {
         assert!(substitute_bound_parameters("SELECT ':x', :x", &[]).is_err());
         assert!(substitute_bound_parameters("SELECT $1", &[]).is_err());
     }
+    #[test]
+    fn dollar_tags_allow_digits_after_the_first_character() {
+        // `$a1$` is a valid tag; `$1` is a positional parameter. The two
+        // lexers used to disagree, so a `$a1$ ... $a1$` body could be scanned
+        // as SQL and its placeholders rewritten.
+        assert_eq!(
+            substitute_bound_parameters("SELECT $a1$ ? $a1$", &[]).unwrap(),
+            "SELECT $a1$ ? $a1$"
+        );
+        assert_eq!(
+            substitute_parameters("SELECT $a1$ $1 $a1$, $1", &[NzValue::Int4(7)]).unwrap(),
+            "SELECT $a1$ $1 $a1$, 7"
+        );
+        assert!(substitute_bound_parameters("SELECT $1", &[]).is_err());
+    }
+
     #[test]
     fn placeholders_follow_netezza_quotes_and_nested_comments() {
         assert_eq!(

@@ -5,7 +5,7 @@
 //! and keep the session; framing faults (bad lengths, truncation,
 //! inconsistent cell layout) must still retire it.
 //!
-//! The production default decodes `CHAR`/`VARCHAR` as Latin-1, which makes
+//! The production default decodes `CHAR`/`VARCHAR` as Latin-9, which makes
 //! every byte sequence decodable; these tests opt into UTF-8 so the
 //! session-survival path is still exercised.
 
@@ -120,7 +120,7 @@ fn start() -> MockServer {
 
 /// The binary-path decode-error cases assert that a *genuinely* undecodable
 /// value (invalid UTF-8) keeps the session alive. With the production default
-/// `CHAR`/`VARCHAR` bytes are Latin-1 and therefore always decodable, so these
+/// `CHAR`/`VARCHAR` bytes are Latin-9 and therefore always decodable, so these
 /// tests opt into UTF-8 decoding explicitly.
 fn utf8_config(server: &MockServer) -> nz_rust::NzConnectionConfig {
     let mut config = server.config();

@@ -366,8 +366,10 @@ async fn replay_latin_varchar_encoding() {
         assert_eq!(
             rows(&outcomes[3], 0, label),
             [
-                strs(&["1", "ó", "ó", "Zażółć gęślą jaźń"]),
-                strs(&["2", "café", "café", "¡Hola! ¿Qué tal?"]),
+                // CHAR(10) keeps the server's blank padding; VARCHAR does not
+                // gain any.
+                strs(&["1", "ó", "ó         ", "Zażółć gęślą jaźń"]),
+                strs(&["2", "café", "café      ", "¡Hola! ¿Qué tal?"]),
             ],
             "{label}"
         );
@@ -826,7 +828,9 @@ async fn replay_temporal_boundaries() {
                 "9999-12-31",
                 "9999-12-31 23:59:59.999999",
                 "23:59:59.999999",
-                "00:00:00-00",
+                // The binary TIMETZ stores an offset in seconds; zero cannot
+                // distinguish `-00` from `+00`, and the server normalises them.
+                "00:00:00+00",
                 "1 year 2 mons 3 days 04:05:06.789012",
             ]),
         ];

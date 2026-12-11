@@ -36,10 +36,13 @@ pub enum SecurityLevel {
 /// Encoding used to decode `CHAR`, `VARCHAR` and `VAR_FIXED_CHAR` values on the
 /// binary (DBOS) result path.
 ///
-/// Netezza stores those types in the database encoding, which is commonly
-/// Latin-1 even when the session encoding is UTF-8. `NCHAR`/`NVARCHAR` and the
-/// text result path always use UTF-8. The default matches the Node driver and
-/// `nzpy`'s `char_varchar_encoding=latin` default.
+/// Netezza stores those types in the database charset, which is LATIN9
+/// (ISO-8859-15) even when the session encoding is UTF-8. LATIN9 and LATIN1
+/// differ in eight positions and neither decoder rejects the other's bytes,
+/// so using the wrong default silently returns the wrong character (a stored
+/// euro reads as the currency sign). `NCHAR`/`NVARCHAR` and the text result
+/// path always use UTF-8. The default matches `nzpy_extended`; LATIN1 remains
+/// available for databases that really use it.
 ///
 /// # Example
 ///
@@ -48,15 +51,17 @@ pub enum SecurityLevel {
 ///
 /// let mut config =
 ///     NzConnectionConfig::new("nz-host", "JUST_DATA", "admin", "secret");
-/// assert_eq!(config.char_varchar_encoding, CharEncoding::Latin1);
+/// assert_eq!(config.char_varchar_encoding, CharEncoding::Latin9);
 ///
 /// config.char_varchar_encoding = CharEncoding::Utf8;
 /// assert_eq!(config.char_varchar_encoding.as_str(), "utf8");
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CharEncoding {
-    /// ISO-8859-1 / Latin-1 (default).
+    /// ISO-8859-15 / Latin-9 (default).
     #[default]
+    Latin9,
+    /// ISO-8859-1 / Latin-1.
     Latin1,
     /// UTF-8.
     Utf8,
@@ -64,19 +69,21 @@ pub enum CharEncoding {
 
 impl CharEncoding {
     /// Parse an encoding name from a connection string. Accepts the spellings
-    /// used by the reference drivers (`latin`, `latin1`, `iso-8859-1`, `utf8`,
-    /// `utf-8`).
+    /// used by the reference drivers, including `latin9`/`iso-8859-15` and the
+    /// explicit LATIN1 aliases.
     pub fn parse(value: &str) -> Option<Self> {
         match value.to_ascii_lowercase().as_str() {
+            "latin9" | "latin-9" | "iso-8859-15" | "iso8859-15" => Some(Self::Latin9),
             "latin" | "latin1" | "latin-1" | "iso-8859-1" | "iso8859-1" => Some(Self::Latin1),
             "utf8" | "utf-8" => Some(Self::Utf8),
             _ => None,
         }
     }
 
-    /// Canonical name (`latin1` or `utf8`).
+    /// Canonical name (`latin9`, `latin1` or `utf8`).
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Latin9 => "latin9",
             Self::Latin1 => "latin1",
             Self::Utf8 => "utf8",
         }
@@ -84,19 +91,25 @@ impl CharEncoding {
 
     /// Decode one `CHAR`/`VARCHAR`/`VAR_FIXED_CHAR` payload.
     ///
-    /// Latin-1 decoding is infallible and returns a borrowed view for pure
-    /// ASCII, so the common case stays allocation-free.
+    /// Latin-9 and Latin-1 decoding are infallible and return a borrowed view
+    /// for pure ASCII, so the common case stays allocation-free.
     pub(crate) fn decode<'a>(self, bytes: &'a [u8]) -> Result<std::borrow::Cow<'a, str>, String> {
         match self {
-            Self::Latin1 => {
+            Self::Latin9 | Self::Latin1 => {
                 if bytes.is_ascii() {
-                    // ASCII is always valid UTF-8.
+                    // ASCII is always valid UTF-8 and identical in both codecs.
                     Ok(std::borrow::Cow::Borrowed(
                         std::str::from_utf8(bytes).expect("ASCII is valid UTF-8"),
                     ))
                 } else {
                     Ok(std::borrow::Cow::Owned(
-                        bytes.iter().map(|&byte| byte as char).collect(),
+                        bytes
+                            .iter()
+                            .map(|&byte| match self {
+                                Self::Latin9 => latin9_char(byte).unwrap_or(byte as char),
+                                _ => byte as char,
+                            })
+                            .collect(),
                     ))
                 }
             }
@@ -105,6 +118,23 @@ impl CharEncoding {
                 .map_err(|error| error.to_string()),
         }
     }
+}
+
+/// The eight bytes where ISO-8859-15 differs from ISO-8859-1. Netezza's
+/// non-Unicode charset is LATIN9; decoding these as LATIN1 succeeds but
+/// returns a different character, so the distinction is observable.
+fn latin9_char(byte: u8) -> Option<char> {
+    Some(match byte {
+        0xA4 => '\u{20AC}', // € (currency sign in Latin-1)
+        0xA6 => '\u{0160}', // Š (broken bar in Latin-1)
+        0xA8 => '\u{0161}', // š (diaeresis in Latin-1)
+        0xB4 => '\u{017D}', // Ž (acute accent in Latin-1)
+        0xB8 => '\u{017E}', // ž (cedilla in Latin-1)
+        0xBC => '\u{0152}', // Œ (1/4 fraction in Latin-1)
+        0xBD => '\u{0153}', // œ (1/2 fraction in Latin-1)
+        0xBE => '\u{0178}', // Ÿ (3/4 fraction in Latin-1)
+        _ => return None,
+    })
 }
 
 impl SecurityLevel {
@@ -421,6 +451,9 @@ pub fn parse_connection_string(connection_string: &str) -> NzResult<NzConnection
         config.port = p;
     }
 
+    // Apply `sslmode` after every other key so `rejectUnauthorized` cannot
+    // flip the effective policy depending on query-string order.
+    let mut ssl_mode: Option<String> = None;
     if let Some(query) = query {
         for pair in query.split('&') {
             let (key, value) = match pair.split_once('=') {
@@ -448,16 +481,7 @@ pub fn parse_connection_string(connection_string: &str) -> NzResult<NzConnection
                         }
                     };
                 }
-                "sslmode" => match value.as_str() {
-                    "disable" => config.security_level = SecurityLevel::OnlyUnsecuredSession,
-                    "require" | "verify-ca" | "verify-full" => {
-                        config.security_level = SecurityLevel::OnlySecuredSession;
-                        if value == "require" {
-                            config.reject_unauthorized = false;
-                        }
-                    }
-                    _ => return Err(NzError::Config("Invalid sslmode".into())),
-                },
+                "sslmode" => ssl_mode = Some(value.to_ascii_lowercase()),
                 "connectiontimeout" | "connection_timeout" => {
                     config.connection_timeout = value
                         .parse()
@@ -476,12 +500,38 @@ pub fn parse_connection_string(connection_string: &str) -> NzResult<NzConnection
                     config.char_varchar_encoding =
                         CharEncoding::parse(&value).ok_or_else(|| {
                             NzError::Config(
-                                "Invalid char_varchar_encoding (expected latin1 or utf8)".into(),
+                                "Invalid char_varchar_encoding (expected latin9, latin1 or utf8)"
+                                    .into(),
                             )
                         })?;
                 }
                 _ => {}
             }
+        }
+    }
+
+    if let Some(mode) = ssl_mode {
+        match mode.as_str() {
+            "disable" => {
+                config.security_level = SecurityLevel::OnlyUnsecuredSession;
+            }
+            "allow" => {
+                config.security_level = SecurityLevel::PreferredUnsecured;
+            }
+            "prefer" => {
+                config.security_level = SecurityLevel::PreferredSecuredSession;
+            }
+            "require" => {
+                config.security_level = SecurityLevel::OnlySecuredSession;
+                // libpq `require` encrypts but does not authenticate the
+                // certificate chain.
+                config.reject_unauthorized = false;
+            }
+            "verify-ca" | "verify-full" => {
+                config.security_level = SecurityLevel::OnlySecuredSession;
+                config.reject_unauthorized = true;
+            }
+            _ => return Err(NzError::Config("Invalid sslmode".into())),
         }
     }
 
@@ -551,7 +601,7 @@ impl ConfigBuilder {
     }
     /// Set the `CHAR`/`VARCHAR` binary decoding encoding.
     ///
-    /// See [`CharEncoding`]; `Latin1` is the default.
+    /// See [`CharEncoding`]; `Latin9` is the default.
     pub fn char_varchar_encoding(mut self, value: CharEncoding) -> Self {
         self.config.char_varchar_encoding = value;
         self
@@ -616,6 +666,37 @@ mod tests {
         assert_eq!(cfg.security_level, SecurityLevel::OnlySecuredSession);
         assert!(!cfg.reject_unauthorized); // sslmode=require
         assert_eq!(cfg.app_name, "myapp");
+    }
+
+    #[test]
+    fn sslmode_covers_the_libpq_vocabulary() {
+        let cases = [
+            ("disable", SecurityLevel::OnlyUnsecuredSession, true),
+            ("allow", SecurityLevel::PreferredUnsecured, true),
+            ("prefer", SecurityLevel::PreferredSecuredSession, true),
+            ("require", SecurityLevel::OnlySecuredSession, false),
+            ("verify-ca", SecurityLevel::OnlySecuredSession, true),
+            ("verify-full", SecurityLevel::OnlySecuredSession, true),
+        ];
+        for (mode, level, reject) in cases {
+            let cfg = parse_connection_string(&format!("nz://u:p@h/db?sslmode={mode}")).unwrap();
+            assert_eq!(cfg.security_level, level, "sslmode={mode}");
+            assert_eq!(cfg.reject_unauthorized, reject, "sslmode={mode}");
+        }
+    }
+
+    #[test]
+    fn sslmode_wins_regardless_of_query_order() {
+        let first =
+            parse_connection_string("nz://u:p@h/db?rejectUnauthorized=true&sslmode=require")
+                .unwrap();
+        let second =
+            parse_connection_string("nz://u:p@h/db?sslmode=require&rejectUnauthorized=true")
+                .unwrap();
+
+        assert!(!first.reject_unauthorized);
+        assert!(!second.reject_unauthorized);
+        assert_eq!(first.security_level, second.security_level);
     }
 
     #[test]
@@ -741,12 +822,15 @@ mod tests {
     }
 
     #[test]
-    fn char_varchar_encoding_defaults_to_latin1_and_is_configurable() {
+    fn char_varchar_encoding_defaults_to_latin9_and_is_configurable() {
         assert_eq!(
             NzConnectionConfig::default().char_varchar_encoding,
-            CharEncoding::Latin1
+            CharEncoding::Latin9
         );
         for (value, expected) in [
+            ("latin9", CharEncoding::Latin9),
+            ("latin-9", CharEncoding::Latin9),
+            ("iso-8859-15", CharEncoding::Latin9),
             ("latin", CharEncoding::Latin1),
             ("latin1", CharEncoding::Latin1),
             ("iso-8859-1", CharEncoding::Latin1),
@@ -759,6 +843,8 @@ mod tests {
 
         let cfg = parse_connection_string("nz://u:p@h/db?char_varchar_encoding=utf8").unwrap();
         assert_eq!(cfg.char_varchar_encoding, CharEncoding::Utf8);
+        let cfg = parse_connection_string("nz://u:p@h/db?char_varchar_encoding=latin").unwrap();
+        assert_eq!(cfg.char_varchar_encoding, CharEncoding::Latin1);
         assert!(parse_connection_string("nz://u:p@h/db?char_varchar_encoding=cp1252").is_err());
 
         let cfg = NzConnectionConfig::builder()
@@ -772,14 +858,37 @@ mod tests {
     }
 
     #[test]
-    fn latin1_decoding_is_infallible_and_utf8_is_checked() {
-        assert_eq!(CharEncoding::Latin1.decode(b"abc").unwrap(), "abc");
+    fn latin9_and_latin1_decoding_are_infallible_and_utf8_is_checked() {
+        assert_eq!(CharEncoding::Latin9.decode(b"abc").unwrap(), "abc");
         assert_eq!(
-            CharEncoding::Latin1.decode(&[0xF3, 0xBF, 0xB3]).unwrap(),
+            CharEncoding::Latin9.decode(&[0xF3, 0xBF, 0xB3]).unwrap(),
             "ó¿³"
         );
+        // The eight positions where the two codecs disagree: neither raises,
+        // so a wrong default silently returns the wrong character.
+        for (byte, expected) in [
+            (0xA4, '€'),
+            (0xA6, 'Š'),
+            (0xA8, 'š'),
+            (0xB4, 'Ž'),
+            (0xB8, 'ž'),
+            (0xBC, 'Œ'),
+            (0xBD, 'œ'),
+            (0xBE, 'Ÿ'),
+        ] {
+            assert_eq!(
+                CharEncoding::Latin9.decode(&[byte]).unwrap(),
+                expected.to_string()
+            );
+            assert_eq!(
+                CharEncoding::Latin1.decode(&[byte]).unwrap(),
+                (byte as char).to_string()
+            );
+        }
+        assert_eq!(CharEncoding::Latin1.decode(b"abc").unwrap(), "abc");
         assert_eq!(CharEncoding::Utf8.decode("ó".as_bytes()).unwrap(), "ó");
         assert!(CharEncoding::Utf8.decode(&[0xF3]).is_err());
+        assert_eq!(CharEncoding::Latin9.as_str(), "latin9");
         assert_eq!(CharEncoding::Latin1.as_str(), "latin1");
         assert_eq!(CharEncoding::Utf8.as_str(), "utf8");
     }

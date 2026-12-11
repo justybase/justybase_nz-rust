@@ -35,7 +35,10 @@
 use crate::buffer::ReadBuffer;
 use crate::cancel::send_cancel;
 use crate::config::NzConnectionConfig;
-use crate::error::{parse_backend_error_fields, validate_protocol_length, NzError, NzResult};
+use crate::error::{
+    parse_backend_error_fields, parse_notice_message, validate_protocol_length, NzDatabaseError,
+    NzError, NzResult,
+};
 use crate::handshake::{handshake, NzStream};
 use crate::messages::{
     code, nz_type, parse_command_complete_rows, parse_transaction_state, TransactionState,
@@ -1731,6 +1734,10 @@ pub struct NzConnection {
     protocol_faulted: bool,
     executing: bool,
     in_transaction: bool,
+    /// An error aborted an explicit transaction block. Netezza then ignores
+    /// every later statement (`*ABORT STATE*`) and `COMMIT` only ends the
+    /// block; reporting either as success would hide lost changes.
+    transaction_failed: bool,
     export_file: Option<File>,
     import_source: Option<(String, ImportSource)>,
     /// Absolute deadline for the command currently being drained.  Keeping
@@ -1797,6 +1804,7 @@ impl NzConnection {
                         protocol_faulted: false,
                         executing: false,
                         in_transaction: false,
+                        transaction_failed: false,
                         export_file: None,
                         import_source: None,
                         command_deadline: None,
@@ -1840,12 +1848,14 @@ impl NzConnection {
         self.backend_secret_key = hs.1.backend_secret_key;
         self.connected = true;
         self.in_transaction = false;
+        self.transaction_failed = false;
         Ok(())
     }
 
     /// Close the socket. Idempotent.
     pub fn close(&mut self) {
         self.in_transaction = false;
+        self.transaction_failed = false;
         self.connected = false;
         self.export_file.take();
         self.import_source.take();
@@ -2294,6 +2304,11 @@ impl NzConnection {
         let (pending_state, had_start) = transaction_state_of(sql);
         if let Some(open) = pending_state {
             self.in_transaction = open;
+            // A fresh BEGIN starts a clean block even when the previous one
+            // was aborted.
+            if open {
+                self.transaction_failed = false;
+            }
         }
         let sent = self.send_query_packet(sql);
         if let Err(e) = sent {
@@ -2326,7 +2341,11 @@ impl NzConnection {
             Err(e) => {
                 // A failed COMMIT/ROLLBACK/END/ABORT must not clear an open
                 // transaction, or the pool would skip its rollback-on-release.
-                self.restore_tx_on_error(sql, prev_in_tx);
+                // The synthetic aborted-block error is the exception: the
+                // server already ended the block with that COMMIT.
+                if !is_aborted_transaction_error(&e) {
+                    self.restore_tx_on_error(sql, prev_in_tx);
+                }
                 self.mark_faulted_after(&e);
                 Err(e)
             }
@@ -2362,6 +2381,11 @@ impl NzConnection {
         let (pending_state, had_start) = transaction_state_of(sql);
         if let Some(open) = pending_state {
             self.in_transaction = open;
+            // A fresh BEGIN starts a clean block even when the previous one
+            // was aborted.
+            if open {
+                self.transaction_failed = false;
+            }
         }
         let sent = self.send_query_packet(sql);
         if let Err(e) = sent {
@@ -2394,7 +2418,9 @@ impl NzConnection {
                 Ok(summary)
             }
             Err(e) => {
-                self.restore_tx_on_error(sql, prev_in_tx);
+                if !is_aborted_transaction_error(&e) {
+                    self.restore_tx_on_error(sql, prev_in_tx);
+                }
                 self.mark_faulted_after(&e);
                 Err(e)
             }
@@ -2685,6 +2711,32 @@ impl NzConnection {
                         let len = self.read_len("commandCompletePayload")?;
                         let data = self.read_payload(len, "commandCompletePayload")?;
                         let text = String::from_utf8_lossy(&data).to_string();
+                        let tag = text.trim_matches('\0').trim();
+                        if tag.starts_with("*ABORT STATE*") {
+                            // The statement was ignored: an earlier error aborted
+                            // the block. Keep the session flagged so the pool
+                            // rolls back instead of handing it to the next user.
+                            self.in_transaction = true;
+                            self.transaction_failed = true;
+                            if error.is_none() {
+                                error = Some(aborted_transaction_error(
+                                    "current transaction is aborted by an earlier error; \
+                                     the statement was ignored. Issue ROLLBACK to end the transaction.",
+                                ));
+                            }
+                        } else {
+                            let command = tag.split_whitespace().next().unwrap_or("");
+                            if command == "COMMIT" || command == "ROLLBACK" {
+                                let failed = self.transaction_failed;
+                                self.transaction_failed = false;
+                                if command == "COMMIT" && failed && error.is_none() {
+                                    error = Some(aborted_transaction_error(
+                                        "the transaction was aborted by an earlier error; \
+                                         COMMIT rolled it back and no changes were saved",
+                                    ));
+                                }
+                            }
+                        }
                         let n = parse_command_complete_rows(&text);
                         if n >= 0 {
                             rows_affected = if rows_affected < 0 {
@@ -2750,6 +2802,11 @@ impl NzConnection {
                         let len = self.read_len("errorResponsePayload")?;
                         let data = self.read_payload(len, "errorResponsePayload")?;
                         let db = parse_backend_error_fields(&data);
+                        if self.in_transaction {
+                            // Netezza aborts the whole block on an error; later
+                            // statements are ignored until ROLLBACK.
+                            self.transaction_failed = true;
+                        }
                         if error.is_none() {
                             error = Some(NzError::Database(Box::new(db)));
                         }
@@ -2757,7 +2814,7 @@ impl NzConnection {
                     code::NOTICE_RESPONSE => {
                         let len = self.read_len("noticeResponsePayload")?;
                         let data = self.read_payload(len, "noticeResponsePayload")?;
-                        let msg = parse_backend_error_fields(&data).message;
+                        let msg = parse_notice_message(&data);
                         if !msg.is_empty() {
                             if sink_error.is_none() {
                                 if let Some(sink) = sink.as_deref_mut() {
@@ -3978,6 +4035,24 @@ fn transaction_state_of(sql: &str) -> (Option<bool>, bool) {
     }
 }
 
+/// Client-side error for a statement ignored inside an aborted transaction
+/// block. SQLSTATE `25P02` is the conventional "in failed SQL transaction"
+/// code; the message is what callers see, so it states that nothing was saved.
+fn aborted_transaction_error(message: &str) -> NzError {
+    NzError::Database(Box::new(NzDatabaseError {
+        severity: Some("ERROR".into()),
+        code: Some("25P02".into()),
+        message: message.into(),
+        ..Default::default()
+    }))
+}
+
+/// Recognises the aborted-block error so a successful-but-unsaving COMMIT is
+/// not restored back to "open transaction" by the generic error path.
+fn is_aborted_transaction_error(error: &NzError) -> bool {
+    matches!(error, NzError::Database(db) if db.code.as_deref() == Some("25P02"))
+}
+
 fn protocol_sync_error(context: &str, detail: &str) -> NzError {
     let preview: String = context.split_whitespace().collect::<Vec<_>>().join(" ");
     let preview = preview.chars().take(80).collect::<String>();
@@ -4283,6 +4358,7 @@ mod tests {
             protocol_faulted: false,
             executing: false,
             in_transaction: false,
+            transaction_failed: false,
             export_file: None,
             import_source: None,
             command_deadline: None,
@@ -4556,7 +4632,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_dbos_latin1_varchar_uses_the_shared_decoder() {
+    fn lazy_dbos_single_byte_varchar_uses_the_shared_decoder() {
         let desc = Arc::new(DbosTupleDesc {
             num_fields: 1,
             num_varying_fields: 1,
@@ -4578,10 +4654,10 @@ mod tests {
 
         assert_eq!(row.try_get::<_, String>(0).unwrap(), "ó");
         assert_eq!(row.try_values().unwrap()[0], NzValue::Text("ó".into()));
-        // A borrowed &str cannot hold transcoded Latin-1 bytes; String and
+        // A borrowed &str cannot hold transcoded single-byte text; String and
         // try_get go through the shared NzValue decoder.
         let error = row.try_get_raw_typed::<_, &str>(0).unwrap_err();
-        assert!(error.to_string().contains("Latin-1"), "{error}");
+        assert!(error.to_string().contains("single-byte"), "{error}");
     }
 
     #[test]

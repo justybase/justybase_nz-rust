@@ -4,16 +4,60 @@ All notable changes to `nz_rust` will be documented here.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-11
+
+First stable `1.0` release. The public API is now frozen under semantic
+versioning. It supersedes `1.0.0-rc.3`; the release candidates are not
+republished.
+
+### Changed
+
+- **Default encoding:** `CharEncoding::Latin9` (ISO-8859-15) is now the default
+  for `CHAR`, `VARCHAR` and `VAR_FIXED_CHAR` on the binary path, matching
+  `nzpy_extended` and Netezza's database charset. `CharEncoding::Latin1` remains
+  available through `char_varchar_encoding=latin`. The two codecs differ in
+  eight positions and neither rejects the other's bytes, so the wrong default
+  silently returned the wrong character (a stored euro became `¤`).
+- The default `SecurityLevel` now prefers a secured session and falls back to
+  plaintext only when the server refuses an upgrade. An unrecognised
+  `SecurityLevel` fails closed instead of downgrading. `sslmode` accepts the
+  full libpq vocabulary (`disable`, `allow`, `prefer`, `require`, `verify-ca`,
+  `verify-full`) and is applied after every other connection option.
+- `OnlyUnsecuredSession` now rejects a server that requests TLS instead of
+  accepting the upgrade.
+
 ### Fixed
 
+- A statement ignored inside an aborted transaction block (`*ABORT STATE*`)
+  and `COMMIT` of such a block were reported as successful. Both now return a
+  database error (SQLSTATE `25P02`), the session remains marked for rollback,
+  and the next command can still run after the block ends. Implemented for both
+  the synchronous connection and the native Tokio client.
+- Fixed-width `CHAR`/`NCHAR` values keep the server's blank padding and
+  NUL-padded `NCHAR` values are normalised to the declared width. `NVARCHAR` is
+  variable length and is no longer padded like `NCHAR`.
+- Procedure notices keep the server's exact text, including the trailing
+  newline; earlier parsing trimmed it.
 - Binary `TIMETZ` decoding rendered a stored zero zone as `-00`. Netezza
   normalises `-00` to `+00` (`'12:34:56-00'::TIMETZ = '12:34:56+00'::TIMETZ`
   is true), so a zero zone must render as `+00`. Every other offset was
   already correct.
+- PostgreSQL dollar-quoted tags with digits after the first character
+  (`$a1$...$a1$`) were mis-scanned by both parameter lexers, so `?` placeholders
+  inside the body could be rewritten.
+- The native async control loop could miss a `notify_waiters()` between reading
+  a flag and polling the notification, sleeping until an unrelated wake-up.
 
 ### Tests
 
-- `types::datetime::tests::timetz_formatting` now pins `+00` for a zero zone.
+- `types::datetime::tests::timetz_formatting` pins `+00` for a zero zone.
+- `config` tests pin the Latin-9 default, all eight differing byte mappings and
+  the explicit Latin-1 aliases. `encoding_matrix` covers CHAR/VARCHAR decoding
+  through a DBOS row on both paths.
+- `mock_server` adds synchronous and native-client tests for aborted transaction
+  blocks, ignored statements and the failing `COMMIT`.
+- `encoding_matrix` and `wire_replay` pin CHAR/NCHAR padding, NVARCHAR length
+  and verbatim notice text.
 
 ## [1.0.0-rc.3] - 2026-11-22
 

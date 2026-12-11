@@ -1,10 +1,10 @@
 # Driver quality report
 
-## Current release: `1.0.0-rc.3`
+## Current release: `1.0.0`
 
-`1.0.0-rc.3` is the current release candidate for the `1.0` series. It
-supersedes `1.0.0-rc.2`, which is not republished. The public API is frozen for
-`1.0`; the crate stays in preview until `1.0.0` has soaked in controlled use.
+`1.0.0` is the current stable release for the `1.0` series. It supersedes the
+`1.0.0-rc.N` candidates, which are not republished. The public API is frozen for
+`1.0` under semantic versioning; the crate is no longer in preview.
 See [COMPATIBILITY.md](COMPATIBILITY.md) for the support matrix and
 [CHANGELOG.md](CHANGELOG.md) for the complete change list.
 
@@ -23,6 +23,11 @@ connection strings are stored in this report or in the repository.
 | The value cache had no regression coverage for failures, isolation or reset | Added unit and live tests for errors, per-column isolation, result-set reset, long keys, high-cardinality disabling and shared allocations |
 | `fuzz/Cargo.lock` kept version `1.0.0-rc.2` and broke the tagged CI build | Lockfile regenerated for the release version |
 | `examples/nz-editor` did not compile with `Arc<str>` values or the new export API | Value conversion and export call sites updated |
+| `CHAR`/`VARCHAR` were decoded as LATIN1 while the appliance stores LATIN9; a stored euro silently became the currency sign | `CharEncoding::Latin9` is the default; explicit `latin` still selects ISO-8859-1 |
+| A statement ignored in an aborted transaction block (`*ABORT STATE*`) and `COMMIT` of that block were reported as successful | Both now return a database error with SQLSTATE `25P02`; the session stays flagged for rollback; both sync and native clients covered by mock-server tests |
+| Fixed-width `CHAR`/`NCHAR` padding was trimmed and `NVARCHAR` was padded like `NCHAR` | Server padding is part of the value; only `NCHAR` is blank-padded |
+| Procedure notices lost the server's trailing newline; a zero `TIMETZ` zone rendered as `-00` | Notices keep their exact text; zero zone renders as `+00` |
+| `OnlyUnsecuredSession` accepted a server-requested TLS upgrade and `sslmode` ignored `allow`/`prefer` | TLS policy is enforced during the handshake and the libpq vocabulary is parsed after all other options |
 
 ### Validation for this release
 
@@ -76,7 +81,7 @@ tag before the crate is uploaded.
 
 > This appendix is retained for project history. It describes version `0.3.0`
 > only; its benchmark numbers, test counts and reference-driver results are not
-> claims about `1.0.0-rc.3`.
+> claims about `1.0.0`.
 
 ### Scope and implementation status
 

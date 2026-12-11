@@ -1243,18 +1243,17 @@ async fn live_cancel_and_timeout_recover_the_same_session_inside_transactions() 
         .unwrap();
     assert!(matches!(outcome, Err(NzError::Cancelled(_))), "{outcome:?}");
     assert!(!client.is_closed());
-    // The appliance aborts a cancelled transaction and then silently ignores
-    // statements (a NOTICE, no error and no rows) until it ends.
-    let ignored = client.query_multi("SELECT CURRENT_SID", &[]).await.unwrap();
-    assert!(ignored.result_sets.is_empty());
-    assert!(
-        ignored
-            .notices
-            .iter()
-            .any(|n| n.contains("transaction is aborted")),
-        "{:?}",
-        ignored.notices
-    );
+    // The appliance aborts a cancelled transaction and then ignores statements
+    // until it ends. The `*ABORT STATE*` tag surfaces as an error (SQLSTATE
+    // 25P02) instead of a silent empty result, so ignored work cannot be
+    // mistaken for a successful query.
+    let ignored = client.query_multi("SELECT CURRENT_SID", &[]).await;
+    let error = match ignored {
+        Err(NzError::Database(error)) => error,
+        other => panic!("aborted block must report an error: {other:?}"),
+    };
+    assert_eq!(error.code.as_deref(), Some("25P02"));
+    assert!(error.message.contains("aborted"), "{}", error.message);
     client.batch_execute("ROLLBACK").await.unwrap();
     assert_eq!(
         session_id(&client).await,

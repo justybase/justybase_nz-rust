@@ -120,6 +120,21 @@ pub fn parse_backend_error_fields(data: &[u8]) -> NzDatabaseError {
     err
 }
 
+/// Notice text for a NoticeResponse body: the server's exact text, trailing
+/// newline included (the vendor driver reports notices verbatim, while an
+/// ERROR message is trimmed). A structured body reports its `M` field; an
+/// unstructured legacy body reports the raw text without the terminator.
+/// `NzDatabaseError::raw` must not be used for structured bodies: it is the
+/// whole payload, field codes included.
+pub(crate) fn parse_notice_message(data: &[u8]) -> String {
+    let parsed = parse_backend_error_fields(data);
+    if parsed.diagnostics.is_empty() {
+        parsed.raw.replace('\0', "")
+    } else {
+        parsed.message
+    }
+}
+
 /// Top-level driver error.
 ///
 /// `Database` is boxed: `NzDatabaseError` carries several `String`s plus a
@@ -275,6 +290,24 @@ mod tests {
         let e = parse_backend_error_fields(b"plain error text\0");
         assert_eq!(e.message, "plain error text");
         assert!(e.code.is_none());
+    }
+
+    #[test]
+    fn notice_message_is_the_m_field_verbatim_not_the_raw_payload() {
+        let body = encode_fields(&[('S', "NOTICE"), ('M', "before\n")]);
+        assert_eq!(parse_notice_message(&body), "before\n");
+        let body = encode_fields(&[('S', "NOTICE"), ('M', "before")]);
+        assert_eq!(parse_notice_message(&body), "before");
+    }
+
+    #[test]
+    fn notice_message_keeps_trailing_newline_in_unstructured_bodies() {
+        assert_eq!(parse_notice_message(b"plain notice\n\0"), "plain notice\n");
+        // ERROR parsing still trims the same bytes.
+        assert_eq!(
+            parse_backend_error_fields(b"plain notice\n\0").message,
+            "plain notice"
+        );
     }
 
     #[test]

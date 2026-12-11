@@ -13,13 +13,13 @@ them.
 
 | Version | Status |
 | --- | --- |
-| `1.0.0-rc.3` | Current release candidate; security fixes are released as new prerelease versions |
-| `1.0.0-rc.2` and earlier | Superseded; upgrade to the current candidate |
+| `1.0.0` | Current stable release; security fixes are released as `1.0.x` patches |
+| `1.0.0-rc.3` and earlier prereleases | Superseded by `1.0.0`; upgrade to the current stable release |
 | `0.x` | Unsupported |
 
-Security fixes are documented in `CHANGELOG.md`. Release candidates are never
-republished: a fix for a published RC is released as the next RC so users can
-tell the builds apart.
+Security fixes are documented in `CHANGELOG.md` and published as new patch
+versions. Published releases are never republished: a fix is released as a new
+version so users can tell the builds apart.
 
 ## Known advisory exception
 

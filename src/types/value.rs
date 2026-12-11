@@ -851,21 +851,21 @@ impl<'a> FromSqlRaw<'a> for &'a str {
                 let text = decoded.map_err(|error| {
                     NzError::Config(format!("invalid encoded SQL text: {error}"))
                 })?;
-                // A borrowed `&str` cannot hold a transcoded Latin-1 value.
+                // A borrowed `&str` cannot hold a transcoded single-byte value.
                 // `String`/`try_get` uses the shared `NzValue` decoder instead.
                 let text = match text {
                     std::borrow::Cow::Borrowed(text) => text,
                     std::borrow::Cow::Owned(_) => {
                         return Err(NzError::Config(
-                            "non-ASCII Latin-1 text requires String or try_get".into(),
+                            "non-ASCII single-byte text requires String or try_get".into(),
                         ))
                     }
                 };
-                return Ok(if matches!(field_type, 15 | 25 | 26) {
-                    text.trim_end_matches([' ', '\0'])
-                } else {
-                    text
-                });
+                // Fixed-width CHAR/NCHAR are blank-padded by the server and the
+                // padding is part of the value. Trimming it here made the lazy
+                // `&str` path disagree with the eager `tuple_desc` decoder and
+                // with the Python/Java drivers.
+                return Ok(text);
             }
             let text = std::str::from_utf8(bytes)
                 .map_err(|error| NzError::Config(format!("invalid UTF-8 SQL text: {error}")))?;

@@ -226,8 +226,8 @@ impl DbosTupleDesc {
     /// metadata (used for the abstime OID 702 fix, nzpy issue #61).
     ///
     /// `CHAR`/`VARCHAR` values decoded from rows produced with this descriptor
-    /// use Latin-1; use [`Self::parse_with_encoding`] to select another
-    /// encoding.
+    /// use the default encoding (Latin-9); use [`Self::parse_with_encoding`] to
+    /// select another encoding.
     pub fn parse(data: &[u8], cached_columns: Option<&[ColumnDesc]>) -> NzResult<Self> {
         Self::parse_with_encoding(data, cached_columns, CharEncoding::default())
     }
@@ -817,7 +817,11 @@ impl DbosTupleDesc {
                 let text = self.char_varchar_encoding.decode(s).map_err(|error| {
                     NzError::Protocol(format!("invalid UTF-8 field {i}: {error}"))
                 })?;
-                *out = StringValueKind::Text.value(text.trim_end_matches(' '));
+                // A CHAR column is blank-padded to its declared width and the
+                // padding is part of the value: the vendor driver returns
+                // "abc  " for CHAR(5), and `length()` on the server agrees.
+                // Trimming here silently shortened every fixed-width value.
+                *out = StringValueKind::Text.value(text);
             }
             nz_type::NZ_TYPE_NCHAR | nz_type::NZ_TYPE_NVARCHAR => {
                 if off + 2 > row.len() {
@@ -829,7 +833,28 @@ impl DbosTupleDesc {
                 }
                 let text = std::str::from_utf8(slice_of(row, off + 2, cursize as usize))
                     .map_err(|e| NzError::Protocol(format!("invalid UTF-8 field {i}: {e}")))?;
-                *out = StringValueKind::Text.value(text.trim_end_matches('\0'));
+                // NCHAR is fixed width: storage NUL-pads it and the vendor
+                // driver returns the value blank-padded to the declared width
+                // ("ab  " for NCHAR(4)). NVARCHAR is variable length and keeps
+                // the length it was given — padding it would append spaces the
+                // server never stored, and the reference implementation pads
+                // only NCHAR. Sharing this arm was a bug: an NVARCHAR(64)
+                // holding "ó" came back as 64 spaces-padded characters.
+                if fld_type == nz_type::NZ_TYPE_NVARCHAR {
+                    *out = StringValueKind::Text.value(text);
+                } else {
+                    let trimmed = text.trim_end_matches('\0');
+                    let width = self.field_size[i].max(0) as usize;
+                    let padded = if trimmed.chars().count() < width {
+                        let mut value = String::with_capacity(width);
+                        value.push_str(trimmed);
+                        value.extend(std::iter::repeat_n(' ', width - trimmed.chars().count()));
+                        value
+                    } else {
+                        trimmed.to_string()
+                    };
+                    *out = StringValueKind::Text.value(padded.as_str());
+                }
             }
             nz_type::NZ_TYPE_VARCHAR | nz_type::NZ_TYPE_VAR_FIXED_CHAR => {
                 if off + 2 > row.len() {

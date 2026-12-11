@@ -1,20 +1,20 @@
 # Compatibility and support matrix
 
 This document records the appliance, encoding, type and API surfaces that
-`nz_rust` 1.0.0-rc.3 claims to support, plus the rules that make the public API
+`nz_rust` 1.0.0 claims to support, plus the rules that make the public API
 stable from this release onward.
 
 ## Validation baseline
 
 | Item | Value |
 | --- | --- |
-| Driver version | `1.0.0-rc.3` |
+| Driver version | `1.0.0` |
 | Primary appliance | IBM Netezza `Release 11.2.2.1 [Build 20]` |
 | Secondary appliance | IBM Netezza `Release 11.2.2.1 [Build 20]` (independent instance) |
 | Two-appliance matrix | PASS on both instances (`scripts/test-live-matrix.ps1 -RequireTwo`) |
 | Live suites on each instance | `live_qualification` 13/13, `live_driver` 14/14, `live_integration` 47/47 |
 | Session encoding | `SHOW NZ_ENCODING` → `UTF8` |
-| Stored `CHAR`/`VARCHAR` bytes | database encoding, observed as Latin-1/CP1250-compatible single bytes |
+| Stored `CHAR`/`VARCHAR` bytes | database encoding, observed as LATIN9 (ISO-8859-15) single bytes |
 | `NCHAR`/`NVARCHAR` bytes | UTF-8 |
 | Rust MSRV | `1.87` |
 | Operating systems in CI | Linux, Windows, macOS |
@@ -32,16 +32,19 @@ Netezza has two different text channels, and the driver treats them separately.
 
 | SQL type | Binary (DBOS) path | Text path |
 | --- | --- | --- |
-| `CHAR`, `VARCHAR`, `VAR_FIXED_CHAR` | decoded with `char_varchar_encoding` (default **Latin-1**) | UTF-8 as rendered by the server |
+| `CHAR`, `VARCHAR`, `VAR_FIXED_CHAR` | decoded with `char_varchar_encoding` (default **Latin-9**) | UTF-8 as rendered by the server |
 | `NCHAR`, `NVARCHAR` | UTF-8 | UTF-8 |
 | `JSON`, `JSONPATH` | UTF-8 | UTF-8 |
 
-The default matches the Node driver and `nzpy` (`char_varchar_encoding=latin`).
-It is required on appliances that store Latin-1 bytes even when the session
+The default matches `nzpy_extended` (`char_varchar_encoding=latin9`). Netezza's
+non-Unicode database charset is LATIN9, not LATIN1: the codecs differ in eight
+positions and neither rejects the other's bytes, so decoding a stored euro
+(`0xA4`) as LATIN1 silently returned the currency sign. It is required on
+appliances that store single-byte database-charset text even when the session
 encoding is UTF-8; decoding those bytes as UTF-8 used to fail the statement.
 
-Configure it explicitly when the database really stores UTF-8 in
-`CHAR`/`VARCHAR`:
+Configure `latin` explicitly for a database that really stores ISO-8859-1, or
+`utf8` when it truly stores UTF-8 in `CHAR`/`VARCHAR`:
 
 ```rust
 use nz_rust::{CharEncoding, NzConnectionConfig};
@@ -54,14 +57,16 @@ config.char_varchar_encoding = CharEncoding::Utf8;
 nz://admin:secret@nz-host:5480/JUST_DATA?char_varchar_encoding=utf8
 ```
 
-Accepted spellings: `latin`, `latin1`, `latin-1`, `iso-8859-1`, `utf8`,
-`utf-8`. Latin-1 decoding is lossless for every byte value (`0x80..=0xFF` map to
-`U+0080..=U+00FF`), but characters outside Latin-1 (for example most Polish
-letters) cannot be represented in `VARCHAR`; store them in `NVARCHAR`. A
-borrowed `&str` cannot hold a transcoded value, so non-ASCII Latin-1 values must
-be read through `String`, `NzValue` or `try_values`; the borrowed
-`try_get_raw_typed::<_, &str>` path returns a clear error instead of corrupting
-the value.
+Accepted spellings: `latin9`, `latin-9`, `iso-8859-15`, `iso8859-15`,
+`latin`, `latin1`, `latin-1`, `iso-8859-1`, `utf8`, `utf-8`. Both single-byte
+codecs are lossless for every byte value; they differ only at `0xA4`, `0xA6`,
+`0xA8`, `0xB4`, `0xB8`, `0xBC`, `0xBD` and `0xBE`. Characters outside the
+database charset (for example most Polish letters on a LATIN9 database) cannot
+be represented in `VARCHAR`; the server substitutes `?` regardless of the
+client setting, so store them in `NVARCHAR`. A borrowed `&str` cannot hold a
+transcoded value, so non-ASCII single-byte values must be read through `String`,
+`NzValue` or `try_values`; the borrowed `try_get_raw_typed::<_, &str>` path
+returns a clear error instead of corrupting the value.
 
 ## Type coverage
 
@@ -119,10 +124,8 @@ not need the conversions can avoid it entirely.
 
 ## Public API stability and semver policy
 
-The following surface has been frozen since `1.0.0-rc.1` for the `1.0` series;
-the current candidate is `1.0.0-rc.3`, and release candidates may still correct
-API mistakes before `1.0.0`.
-After `1.0.0`, changes follow Cargo's interpretation of Semantic Versioning:
+The following surface is stable and frozen in `1.0.0` for the `1.0` series.
+Changes follow Cargo's interpretation of Semantic Versioning:
 
 - **Patch releases** (`1.0.x`) contain bug, security and documentation fixes
   only. They do not remove or change public items, method signatures, feature
@@ -130,9 +133,8 @@ After `1.0.0`, changes follow Cargo's interpretation of Semantic Versioning:
 - **Minor releases** (`1.x.0`) may add public items, trait implementations,
   feature flags and variants of non-exhaustive enums. Breaking changes require
   a major release (`2.0.0`).
-- **Release candidates** (`1.0.0-rc.N`) may still correct API mistakes before
-  `1.0.0`. Each RC documents every change in `CHANGELOG.md`; applications
-  should pin the exact prerelease while evaluating.
+- The `1.0.0-rc.N` candidates are superseded by `1.0.0`; no further RCs are
+  planned for the `1.0` line.
 - The `compat` feature is a migration surface, not a second stability tier: its
   items follow the same semver rules as the native API.
 - Internal protocol modules (`messages`, `buffer`, `handshake`, `tuple_desc`)
@@ -173,14 +175,14 @@ scripts/test-live-matrix.sh --require-two   # fail if NZ_DEV2_* is absent
 ```
 
 The report is written to `target/live-matrix/report.txt` and is excluded from
-the published crate. For `1.0.0-rc.3` the matrix was run with `-RequireTwo` and
+the published crate. For `1.0.0` the matrix was run with `-RequireTwo` and
 passed on both instances; both run the same server build, so this confirms
 instance independence rather than coverage of every server release. The full
 live suites were also run on both instances. The cache benchmark test needs
 `JUST_DATA.PERF.EVENTS_400K` and `JUST_DATA.ADMIN.FACTPRODUCTINVENTORY`; the
 benchmark schema/table were provisioned on the secondary instance before the
 run, and the test remains `#[ignore]`d when that data is unavailable. A matrix
-run is required before tagging `1.0.0` and is recommended for every appliance
+run was completed before tagging `1.0.0` and is recommended for every appliance
 patch level.
 
 ## Reporting a compatibility problem
