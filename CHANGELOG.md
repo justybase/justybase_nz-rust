@@ -4,6 +4,16 @@ All notable changes to `nz_rust` will be documented here.
 
 ## [Unreleased]
 
+### Added
+
+- `sslTargetHost` connection option (`NzConnectionConfig::ssl_target_host`):
+  the host name presented for TLS SNI and matched against the server
+  certificate instead of the dialed host, so `verify-full` works through a
+  loopback SSH tunnel or another forwarder whose address the certificate
+  does not name. Aliases: `ssl_target_host`, `tlsTargetHost`,
+  `tls_target_host`. TCP dialing is unaffected. Mirrors the .NET driver's
+  `SslTargetHost` (1.14.0) so connection strings stay portable.
+
 ## [1.0.0] - 2026-12-11
 
 First stable `1.0` release. The public API is now frozen under semantic

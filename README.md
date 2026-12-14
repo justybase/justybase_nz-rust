@@ -204,6 +204,17 @@ nz_rust = { version = "1.0.0", features = ["ssl"] }
 The default build has no TLS dependency. The `ssl` feature enables Rustls and
 the CA bundle support used by secured Netezza sessions.
 
+When the dialed address is not the name the server certificate carries —
+a loopback SSH tunnel, a proxy or a port forward — set the TLS server name
+with the `sslTargetHost` connection option (or
+`NzConnectionConfig::ssl_target_host` / `ConfigBuilder::ssl_target_host`):
+it is presented for SNI and matched against the certificate, while TCP
+still dials `host`. For example,
+`nz://user:password@127.0.0.1:15480/JUST_DATA?sslmode=verify-full&sslTargetHost=nps.example`
+verifies the certificate against `nps.example` through a tunnel on
+loopback port 15480. Without the option, the dialed host is used, as
+before.
+
 ## Quick start
 
 The following example connects to a Netezza database and reads a small result
@@ -255,8 +266,8 @@ let mut connection = Client::connect_with_str(
 ```
 
 Supported connection-string details include percent-decoding, query options
-such as `sslmode`, `securityLevel`, `commandTimeout`, `connectionTimeout` and
-`char_varchar_encoding`, and bracketed IPv6 hosts:
+such as `sslmode`, `sslTargetHost`, `securityLevel`, `commandTimeout`,
+`connectionTimeout` and `char_varchar_encoding`, and bracketed IPv6 hosts:
 
 ```text
 nz://user:password@[2001:db8::10]:5480/JUST_DATA?sslmode=verify-full

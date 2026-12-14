@@ -230,13 +230,9 @@ fn upgrade_tls(stream: NzStream, config: &NzConnectionConfig) -> NzResult<NzStre
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
             .with_no_client_auth()
     };
-    let host = config
-        .host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(&config.host);
-    let name = ServerName::try_from(host.to_string())
-        .map_err(|_| NzError::Config(format!("invalid TLS server name: {}", config.host)))?;
+    let server_name = config.tls_server_name();
+    let name = ServerName::try_from(server_name.to_string())
+        .map_err(|_| NzError::Config(format!("invalid TLS server name: {server_name}")))?;
     let connection = rustls::ClientConnection::new(Arc::new(client_config), name)
         .map_err(|e| NzError::Config(format!("TLS setup failed: {e}")))?;
     Ok(NzStream::Tls(Box::new(rustls::StreamOwned::new(

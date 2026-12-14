@@ -1639,6 +1639,67 @@ async fn native_and_legacy_tls_handshake_query_and_certificate_validation() {
 
 #[cfg(feature = "ssl")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_and_legacy_tls_verify_against_ssl_target_host() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = mock_config(listener.local_addr().unwrap().port());
+    config.security_level = SecurityLevel::OnlySecuredSession;
+    config.ssl_cert_path = Some(format!(
+        "{}/tests/fixtures/tls/localhost-cert.pem",
+        env!("CARGO_MANIFEST_DIR")
+    ));
+    // Dialed host is the loopback IP; the certificate names localhost.
+    config.ssl_target_host = Some("localhost".into());
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut stream = serve_tls_handshake(stream);
+            assert_eq!(read_query(&mut stream), "SELECT tls");
+            send_select_response(&mut stream);
+        }
+    });
+    let client = nz_rust::Client::connect(&config).await.unwrap();
+    assert_eq!(client.query("SELECT tls", &[]).await.unwrap().len(), 1);
+    client.close().await.unwrap();
+    let sync_config = config.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut connection = NzConnection::connect(&sync_config).unwrap();
+        assert_eq!(connection.query("SELECT tls", &[]).unwrap().rows().len(), 1);
+        connection.close();
+    })
+    .await
+    .unwrap();
+    server.join().unwrap();
+}
+
+#[cfg(feature = "ssl")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_and_legacy_tls_reject_when_ssl_target_host_mismatches() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = mock_config(listener.local_addr().unwrap().port());
+    config.security_level = SecurityLevel::OnlySecuredSession;
+    config.ssl_cert_path = Some(format!(
+        "{}/tests/fixtures/tls/localhost-cert.pem",
+        env!("CARGO_MANIFEST_DIR")
+    ));
+    config.ssl_target_host = Some("wrong.example".into());
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut tls = serve_tls_transport(stream);
+            assert!(tls.conn.complete_io(&mut tls.sock).is_err());
+        }
+    });
+    assert!(nz_rust::Client::connect(&config).await.is_err());
+    tokio::task::spawn_blocking(move || {
+        assert!(NzConnection::connect(&config).is_err());
+    })
+    .await
+    .unwrap();
+    server.join().unwrap();
+}
+
+#[cfg(feature = "ssl")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_and_legacy_tls_reject_untrusted_certificate() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut config = mock_config(listener.local_addr().unwrap().port());

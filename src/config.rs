@@ -182,6 +182,13 @@ pub struct NzConnectionConfig {
     pub security_level: SecurityLevel,
     /// Optional path to a trusted CA certificate (PEM) for TLS sessions.
     pub ssl_cert_path: Option<String>,
+    /// Optional TLS server name presented for SNI and matched against the
+    /// server certificate, instead of the dialed `host`. `None` (the
+    /// default) uses `host`. Set it when the connection dials a different
+    /// address than the certificate names — for example a loopback SSH
+    /// tunnel to a server whose certificate names its real host. TCP
+    /// dialing is unaffected.
+    pub ssl_target_host: Option<String>,
     /// When false, self-signed certificates are accepted (TLS only).
     pub reject_unauthorized: bool,
     /// Connection timeout in seconds (default 10).
@@ -211,6 +218,7 @@ impl fmt::Debug for NzConnectionConfig {
             .field("password", &"[REDACTED]")
             .field("security_level", &self.security_level)
             .field("ssl_cert_path", &self.ssl_cert_path)
+            .field("ssl_target_host", &self.ssl_target_host)
             .field("reject_unauthorized", &self.reject_unauthorized)
             .field("connection_timeout", &self.connection_timeout)
             .field("command_timeout", &self.command_timeout)
@@ -234,6 +242,7 @@ impl Default for NzConnectionConfig {
             password: String::new(),
             security_level: SecurityLevel::default(),
             ssl_cert_path: None,
+            ssl_target_host: None,
             reject_unauthorized: true,
             connection_timeout: 10,
             command_timeout: 0,
@@ -342,6 +351,21 @@ fn parse_client_type(s: &str) -> NzResult<i16> {
             .parse::<i16>()
             .map_err(|_| NzError::Config("Invalid client type".into())),
     }
+}
+
+fn parse_ssl_target_host(value: &str) -> NzResult<Option<String>> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    // A host name or IP literal only: embedded whitespace is a mistyped or
+    // pasted-together value, never a name a certificate could carry.
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(NzError::Config(
+            "Invalid sslTargetHost (expected a host name or IP address without whitespace)".into(),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 /// Parse a Netezza connection URI into [`NzConnectionConfig`].
@@ -470,6 +494,9 @@ pub fn parse_connection_string(connection_string: &str) -> NzResult<NzConnection
                 "sslcertfilepath" | "sslcerfilepath" | "ssl_cert" | "sslcert" => {
                     config.ssl_cert_path = Some(value)
                 }
+                "ssltargethost" | "ssl_target_host" | "tlstargethost" | "tls_target_host" => {
+                    config.ssl_target_host = parse_ssl_target_host(&value)?;
+                }
                 "rejectunauthorized" | "reject_unauthorized" => {
                     config.reject_unauthorized = match value.as_str() {
                         "true" | "1" => true,
@@ -574,6 +601,13 @@ impl ConfigBuilder {
         self.config.security_level = value;
         self
     }
+    /// Set the TLS server name used for SNI and certificate host-name
+    /// verification instead of the dialed host (see
+    /// [`NzConnectionConfig::ssl_target_host`]).
+    pub fn ssl_target_host(mut self, value: impl Into<String>) -> Self {
+        self.config.ssl_target_host = Some(value.into());
+        self
+    }
     /// Set the external-table file policy.
     pub fn external_files(mut self, value: crate::ExternalFilePolicy) -> Self {
         self.config.external_files = value;
@@ -644,7 +678,29 @@ impl NzConnectionConfig {
                 "connection settings cannot contain NUL".into(),
             ));
         }
+        if let Some(target) = &self.ssl_target_host {
+            if target.is_empty() || target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(NzError::Config(
+                    "Invalid ssl_target_host (expected a host name or IP address without whitespace)"
+                        .into(),
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// The name presented for TLS SNI and certificate host-name checking:
+    /// the configured TLS target host when given, else the dialed host,
+    /// with surrounding brackets of an IPv6 literal removed.
+    pub(crate) fn tls_server_name(&self) -> &str {
+        let raw = self
+            .ssl_target_host
+            .as_deref()
+            .unwrap_or(self.host.as_str())
+            .trim();
+        raw.strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(raw)
     }
 }
 
@@ -697,6 +753,50 @@ mod tests {
         assert!(!first.reject_unauthorized);
         assert!(!second.reject_unauthorized);
         assert_eq!(first.security_level, second.security_level);
+    }
+
+    #[test]
+    fn ssl_target_host_parses_aliases_and_defaults_to_none() {
+        assert_eq!(
+            parse_connection_string("nz://u:p@127.0.0.1/db")
+                .unwrap()
+                .ssl_target_host,
+            None
+        );
+        for key in [
+            "ssltargethost",
+            "ssl_target_host",
+            "tlsTargetHost",
+            "TLS_TARGET_HOST",
+        ] {
+            let cfg = parse_connection_string(&format!("nz://u:p@127.0.0.1/db?{key}=nps.example"))
+                .unwrap();
+            assert_eq!(
+                cfg.ssl_target_host.as_deref(),
+                Some("nps.example"),
+                "key={key}"
+            );
+            // TLS naming only: the dialed host stays as written.
+            assert_eq!(cfg.host, "127.0.0.1");
+            assert_eq!(cfg.tls_server_name(), "nps.example");
+        }
+        let cfg = parse_connection_string("nz://u:p@h/db").unwrap();
+        assert_eq!(cfg.tls_server_name(), "h");
+    }
+
+    #[test]
+    fn ssl_target_host_rejects_embedded_whitespace() {
+        let error = parse_connection_string("nz://u:p@h/db?sslTargetHost=nz%20prod")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("Invalid sslTargetHost"),
+            "unexpected error: {error}"
+        );
+
+        let mut cfg = parse_connection_string("nz://u:p@h/db").unwrap();
+        cfg.ssl_target_host = Some("nz prod".into());
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

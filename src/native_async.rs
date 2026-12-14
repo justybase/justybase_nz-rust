@@ -2682,15 +2682,9 @@ impl AsyncSession {
                 .with_custom_certificate_verifier(Arc::new(AsyncNoCertificateVerification))
                 .with_no_client_auth()
         };
-        let host = self
-            .config
-            .host
-            .strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .unwrap_or(&self.config.host);
-        let name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| {
-            NzError::Config(format!("invalid TLS server name: {}", self.config.host))
-        })?;
+        let server_name = self.config.tls_server_name();
+        let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
+            .map_err(|_| NzError::Config(format!("invalid TLS server name: {server_name}")))?;
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
         let tls = connector
             .connect(name, stream)
