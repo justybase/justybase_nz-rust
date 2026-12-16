@@ -2,7 +2,27 @@
 
 All notable changes to `nz_rust` will be documented here.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-16
+
+### Fixed
+
+- External-table statement classification now mirrors the reference grammar:
+  direction is bound to `FROM EXTERNAL` versus `CREATE EXTERNAL TABLE`
+  (including named, qualified, quoted-identifier, column-list and `SAMEAS`
+  forms), false-positive keywords in `WHERE`, literals, quoted identifiers or
+  nested block comments cannot authorize paths, and unterminated statements
+  fail closed.
+- External-table transfers are claimed per statement: each declared load or
+  unload path may transfer once, unload data requires an open matching target,
+  repeated unload/log requests are refused, and at most three distinct log
+  files are accepted per statement. Log file names and types (`1`/`2`/`3`) are
+  validated and existing logs receive `.2`/`.3` suffixes; a log transfer
+  without a declared `LOGDIR` is drained and ignored, while a declared `LOGDIR`
+  must match the server-named directory.
+- Server unload error frames now consume both the error message and error
+  object strings, keeping the session aligned. Pending unload streams are
+  closed and newly created files removed on statement end, error, cancel and
+  connection close/reset.
 
 ### Added
 

@@ -1251,10 +1251,12 @@ fn synchronous_import_reader_sends_bounded_chunks() {
     let expected = vec![b'x'; 1001];
     let source_for_server = source.clone();
     let expected_for_server = expected.clone();
+    let sql =
+        format!("INSERT INTO TARGET SELECT * FROM EXTERNAL '{source}' USING (REMOTESOURCE 'rust')");
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         serve_handshake(&mut stream);
-        assert_eq!(read_query(&mut stream), "INSERT FROM EXTERNAL");
+        assert_eq!(read_query(&mut stream), sql);
         send_import_request(&mut stream, &source_for_server, 17);
         assert_eq!(read_import_data(&mut stream, 17), expected_for_server);
         send_message(&mut stream, b'C', b"INSERT 1\0");
@@ -1263,7 +1265,9 @@ fn synchronous_import_reader_sends_bounded_chunks() {
     let mut connection = NzConnection::connect(&mock_config(address.port())).unwrap();
     connection
         .query_with_import_reader(
-            "INSERT FROM EXTERNAL",
+            &format!(
+                "INSERT INTO TARGET SELECT * FROM EXTERNAL '{source}' USING (REMOTESOURCE 'rust')"
+            ),
             &[],
             &source,
             std::io::Cursor::new(expected),
@@ -1285,10 +1289,12 @@ async fn native_async_import_reader_sends_bounded_chunks() {
     let expected = vec![b'y'; 1001];
     let source_for_server = source.clone();
     let expected_for_server = expected.clone();
+    let sql =
+        format!("INSERT INTO TARGET SELECT * FROM EXTERNAL '{source}' USING (REMOTESOURCE 'rust')");
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         serve_handshake(&mut stream);
-        assert_eq!(read_query(&mut stream), "INSERT FROM EXTERNAL");
+        assert_eq!(read_query(&mut stream), sql);
         send_import_request(&mut stream, &source_for_server, 23);
         assert_eq!(read_import_data(&mut stream, 23), expected_for_server);
         send_message(&mut stream, b'C', b"INSERT 1\0");
@@ -1300,7 +1306,9 @@ async fn native_async_import_reader_sends_bounded_chunks() {
     let driver = tokio::spawn(connection);
     client
         .query_with_import_reader(
-            "INSERT FROM EXTERNAL",
+            &format!(
+                "INSERT INTO TARGET SELECT * FROM EXTERNAL '{source}' USING (REMOTESOURCE 'rust')"
+            ),
             &[],
             &source,
             std::io::Cursor::new(expected),
@@ -1329,10 +1337,15 @@ fn external_export_writes_each_protocol_chunk() {
             .as_nanos()
     ));
     let filename = path.to_string_lossy().into_owned();
+    let sql = format!(
+        "CREATE EXTERNAL TABLE '{}' USING (REMOTESOURCE 'rust') AS SELECT 1",
+        filename.replace('\'', "''")
+    );
+    let sql_for_server = sql.clone();
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         serve_handshake(&mut stream);
-        assert_eq!(read_query(&mut stream), "EXPORT EXTERNAL");
+        assert_eq!(read_query(&mut stream), sql_for_server);
         let mut start = vec![b'u'];
         start.extend_from_slice(&[0; 4 + 10 + 16]);
         start.extend_from_slice(&((filename.len() + 1) as i32).to_be_bytes());
@@ -1355,7 +1368,7 @@ fn external_export_writes_each_protocol_chunk() {
         send_ready(&mut stream);
     });
     let mut connection = NzConnection::connect(&mock_config(address.port())).unwrap();
-    connection.query("EXPORT EXTERNAL", &[]).unwrap();
+    connection.query(&sql, &[]).unwrap();
     connection.close();
     server.join().unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"1|alpha\n2|beta\n");

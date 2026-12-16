@@ -16,6 +16,20 @@ pub enum ExternalFilePolicy {
     Unrestricted,
 }
 impl ExternalFilePolicy {
+    /// Destination for a server-requested log file.
+    ///
+    /// `Disabled` refuses the file (the caller drains its payload); `Directory`
+    /// always writes directly inside the configured directory; `Unrestricted`
+    /// writes inside the statement-declared LOGDIR. The caller validates that
+    /// `filename` is a single plain file name before joining it.
+    pub(crate) fn log_target(&self, server_log_dir: &str, leaf: &str) -> Option<PathBuf> {
+        match self {
+            Self::Disabled => None,
+            Self::Unrestricted => Some(Path::new(server_log_dir).join(leaf)),
+            Self::Directory(root) => Some(root.join(leaf)),
+        }
+    }
+
     pub(crate) fn resolve(&self, path: &Path) -> io::Result<PathBuf> {
         if path.as_os_str().is_empty() {
             return Err(io::Error::new(
@@ -66,6 +80,23 @@ impl ExternalFilePolicy {
         }
     }
 }
+pub(crate) fn log_extension(log_type: i32) -> Option<&'static str> {
+    match log_type {
+        1 => Some(".nzlog"),
+        2 => Some(".nzbad"),
+        3 => Some(".nzstats"),
+        _ => None,
+    }
+}
+
+pub(crate) fn valid_log_file_name(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !name.chars().any(|ch| matches!(ch, '\\' | '/' | ':' | '\0'))
+}
+
 pub(crate) fn decode_filename(bytes: &[u8]) -> crate::NzResult<String> {
     let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
     let name = std::str::from_utf8(bytes)

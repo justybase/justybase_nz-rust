@@ -39,6 +39,7 @@ use crate::error::{
     parse_backend_error_fields, parse_notice_message, validate_protocol_length, NzDatabaseError,
     NzError, NzResult,
 };
+use crate::external_sql::{refusal_error, ExternalTransferState};
 use crate::handshake::{handshake, NzStream};
 use crate::messages::{
     code, nz_type, parse_command_complete_rows, parse_transaction_state, TransactionState,
@@ -49,10 +50,11 @@ use crate::types::text::{build_simple_query_packet, parse_text_data_row_classifi
 use crate::types::value::{FromSql, FromSqlRaw, NzValue, RawValue, ToSql};
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1739,6 +1741,8 @@ pub struct NzConnection {
     /// block; reporting either as success would hide lost changes.
     transaction_failed: bool,
     export_file: Option<File>,
+    export_created_path: Option<PathBuf>,
+    external_state: ExternalTransferState,
     import_source: Option<(String, ImportSource)>,
     /// Absolute deadline for the command currently being drained.  Keeping
     /// the deadline on the connection lets every low-level buffered read
@@ -1806,6 +1810,8 @@ impl NzConnection {
                         in_transaction: false,
                         transaction_failed: false,
                         export_file: None,
+                        export_created_path: None,
+                        external_state: ExternalTransferState::deny_all(),
                         import_source: None,
                         command_deadline: None,
                         protocol_sync_required: false,
@@ -1852,12 +1858,31 @@ impl NzConnection {
         Ok(())
     }
 
+    /// Close and, when the unload never completed, remove the file this
+    /// statement created. Idempotent.
+    fn cleanup_pending_export(&mut self) {
+        self.export_file.take();
+        if let Some(path) = self.export_created_path.take() {
+            if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+                if !metadata.file_type().is_symlink() && !metadata.is_dir() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    fn finish_external_statement(&mut self) {
+        self.cleanup_pending_export();
+        self.external_state = ExternalTransferState::deny_all();
+    }
+
     /// Close the socket. Idempotent.
     pub fn close(&mut self) {
         self.in_transaction = false;
         self.transaction_failed = false;
         self.connected = false;
-        self.export_file.take();
+        self.cleanup_pending_export();
+        self.external_state = ExternalTransferState::deny_all();
         self.import_source.take();
         if let Some(mut s) = self.stream.take() {
             let _ = s.shutdown();
@@ -2253,7 +2278,8 @@ impl NzConnection {
     fn mark_protocol_fault(&mut self) {
         self.protocol_faulted = true;
         self.connected = false;
-        self.export_file.take();
+        self.cleanup_pending_export();
+        self.external_state = ExternalTransferState::deny_all();
         self.import_source.take();
         if let Some(mut s) = self.stream.take() {
             let _ = s.shutdown();
@@ -2346,6 +2372,7 @@ impl NzConnection {
                 if !is_aborted_transaction_error(&e) {
                     self.restore_tx_on_error(sql, prev_in_tx);
                 }
+                self.cleanup_pending_export();
                 self.mark_faulted_after(&e);
                 Err(e)
             }
@@ -2421,6 +2448,7 @@ impl NzConnection {
                 if !is_aborted_transaction_error(&e) {
                     self.restore_tx_on_error(sql, prev_in_tx);
                 }
+                self.cleanup_pending_export();
                 self.mark_faulted_after(&e);
                 Err(e)
             }
@@ -2437,6 +2465,8 @@ impl NzConnection {
     }
 
     fn send_query_packet(&mut self, sql: &str) -> NzResult<()> {
+        self.cleanup_pending_export();
+        self.external_state = ExternalTransferState::begin(sql);
         self.ensure_protocol_synced(sql)?;
         self.command_number += 1;
         if self.command_number > 100_000 {
@@ -2547,6 +2577,7 @@ impl NzConnection {
                     }
                     b'x' => {
                         self.skip_bytes_raw(4)?;
+                        self.cleanup_pending_export();
                         continue;
                     }
                     b'e' => {
@@ -2782,6 +2813,7 @@ impl NzConnection {
                         } else {
                             flush_current(&mut current, &mut sets, &mut row_columns);
                         }
+                        self.finish_external_statement();
                         self.protocol_sync_required = false;
                         break;
                     }
@@ -3140,6 +3172,34 @@ impl NzConnection {
         let r = buf.read_bytes(&mut guard, len);
         self.stream_restore(guard, buf);
         r
+    }
+
+    fn read_short_payload(&mut self, field: &str) -> NzResult<()> {
+        let len: usize = {
+            let mut guard = self.stream_take()?;
+            let mut buf = self.buffer.take();
+            let r: NzResult<usize> = (|| {
+                buf.ensure_data(&mut guard, 2)?;
+                let b = buf.read_bytes(&mut guard, 2)?;
+                Ok(u16::from_be_bytes([b[0], b[1]]) as usize)
+            })();
+            self.stream_restore(guard, buf);
+            r?
+        };
+        if len > 0 {
+            let _ = self.read_payload(len, field)?;
+        }
+        Ok(())
+    }
+
+    fn drain_ext_log_payload(&mut self) -> NzResult<()> {
+        loop {
+            let len = self.read_len("externalTableLogChunk")?;
+            if len == 0 {
+                return Ok(());
+            }
+            let _ = self.read_payload(len, "externalTableLogChunk")?;
+        }
     }
 
     fn read_dbos_tuple_into(
@@ -3532,15 +3592,33 @@ impl NzConnection {
         }
         let name = self.read_payload(len, "externalTableExportFilename")?;
         let filename = crate::external::decode_filename(&name)?;
-        match self
-            .config
-            .external_files
-            .resolve(std::path::Path::new(&filename))
-            .and_then(File::create)
+        let unload_open = self.export_file.is_some();
+        self.external_state
+            .require_unload_path(&filename, unload_open)?;
+        let resolved = match self.config.external_files.resolve(Path::new(&filename)) {
+            Ok(path) => path,
+            Err(_) => {
+                // Tell the appliance the open failed (C#/Node parity: status 1).
+                self.write_all_raw(&1i32.to_be_bytes())?;
+                return Ok(());
+            }
+        };
+        let existed = std::fs::symlink_metadata(&resolved).is_ok();
+        if std::fs::symlink_metadata(&resolved)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
         {
-            Ok(f) => {
-                self.export_file = Some(f);
-                self.write_all_raw(&[0, 0, 0, 0])?;
+            self.write_all_raw(&1i32.to_be_bytes())?;
+            return Ok(());
+        }
+        match File::create(&resolved) {
+            Ok(file) => {
+                self.export_file = Some(file);
+                self.export_created_path = if existed { None } else { Some(resolved) };
+                if let Err(error) = self.write_all_raw(&[0, 0, 0, 0]) {
+                    self.cleanup_pending_export();
+                    return Err(error);
+                }
                 Ok(())
             }
             Err(_) => {
@@ -3552,10 +3630,19 @@ impl NzConnection {
     }
 
     fn handle_export_data(&mut self) -> NzResult<()> {
+        if self.export_file.is_none() {
+            return Err(refusal_error(
+                "an unload data block arrived without a matching unload request",
+            ));
+        }
         // Frame header (4) + 4 reserved, then status loop.
         self.skip_frame_header()?;
         self.skip_bytes_raw(4)?;
-        self.consume_export_stream()
+        let result = self.consume_export_stream();
+        if result.is_err() {
+            self.cleanup_pending_export();
+        }
+        result
     }
 
     fn consume_export_stream(&mut self) -> NzResult<()> {
@@ -3585,39 +3672,40 @@ impl NzConnection {
                     };
                     if n > 0 {
                         let chunk = self.read_payload(n, "externalTableExportDataChunk")?;
-                        if let Some(f) = self.export_file.as_mut() {
-                            f.write_all(&chunk).map_err(NzError::Io)?;
+                        let write_result =
+                            self.export_file.as_mut().map(|file| file.write_all(&chunk));
+                        if let Some(Err(error)) = write_result {
+                            self.cleanup_pending_export();
+                            return Err(NzError::Io(error));
                         }
                     }
                 }
                 3 => {
-                    // DONE
-                    if let Some(mut f) = self.export_file.take() {
-                        f.flush().map_err(NzError::Io)?;
+                    // DONE: the unload completed, so keep the created file.
+                    let flush_result = match self.export_file.take() {
+                        Some(mut file) => file.flush(),
+                        None => Ok(()),
+                    };
+                    match flush_result {
+                        Ok(()) => {
+                            self.export_created_path = None;
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            self.cleanup_pending_export();
+                            return Err(NzError::Io(error));
+                        }
                     }
-                    return Ok(());
                 }
                 2 => {
-                    // ERROR: len(u16) + message
-                    let len: usize = {
-                        let mut guard = self.stream_take()?;
-                        let mut buf = self.buffer.take();
-                        let r: NzResult<usize> = (|| {
-                            buf.ensure_data(&mut guard, 2)?;
-                            let b = buf.read_bytes(&mut guard, 2)?;
-                            Ok(u16::from_be_bytes(b[..2].try_into().unwrap()) as usize)
-                        })();
-                        self.stream_restore(guard, buf);
-                        r?
-                    };
-                    if len > 0 {
-                        let _ = self.read_payload(len, "externalTableErrorMessage")?;
-                    }
-                    self.export_file.take();
+                    // ERROR: length-prefixed message and error object strings.
+                    self.read_short_payload("externalTableErrorMessage")?;
+                    self.read_short_payload("externalTableErrorObject")?;
+                    self.cleanup_pending_export();
                     return Ok(());
                 }
                 _ => {
-                    self.export_file.take();
+                    self.cleanup_pending_export();
                     return Ok(());
                 }
             }
@@ -3642,6 +3730,7 @@ impl NzConnection {
             }
         }
         let filename = crate::external::decode_filename(&name_bytes)?;
+        self.external_state.require_load_path(&filename)?;
         let mut guard = self.stream_take()?;
         let mut buf = self.buffer.take();
         let header = (|| {
@@ -3723,6 +3812,11 @@ impl NzConnection {
     }
 
     fn handle_ext_log(&mut self) -> NzResult<()> {
+        if !self.external_state.allows_transfer() {
+            return Err(refusal_error(
+                "the current statement did not name an EXTERNAL table with REMOTESOURCE",
+            ));
+        }
         // Frame header (4, consumed as generic 4), logDirLen(4), dir, NUL?,
         // filename NUL-terminated, logType(4), then length-prefixed chunks to EOF(0).
         self.skip_frame_header()?;
@@ -3756,19 +3850,50 @@ impl NzConnection {
             self.stream_restore(guard, buf);
             r?
         };
-        let ext = match log_type {
-            1 => ".nzlog",
-            2 => ".nzbad",
-            3 => ".nzstats",
-            _ => ".log",
-        };
-        let path = std::path::Path::new(&log_dir).join(format!("{filename}{ext}"));
-        let mut file = self
+        if !self.external_state.has_declared_log_directory() {
+            // No LOGDIR was declared by the user: drain and ignore the
+            // server's log file without writing anything locally or faulting.
+            return self.drain_ext_log_payload();
+        }
+        self.external_state.require_log_directory(&log_dir)?;
+        if !crate::external::valid_log_file_name(&filename) {
+            return Err(refusal_error(
+                "the server supplied an invalid external-table log file name",
+            ));
+        }
+        let ext = crate::external::log_extension(log_type)
+            .ok_or_else(|| refusal_error(format!("unknown external-table log type {log_type}")))?;
+        self.external_state
+            .claim_log_transfer(&filename, log_type)?;
+
+        let base = self
             .config
             .external_files
-            .resolve(&path)
-            .and_then(File::create)
-            .ok();
+            .log_target(&log_dir, &format!("{filename}{ext}"))
+            .and_then(|candidate| self.config.external_files.resolve(&candidate).ok());
+        let mut file = base.and_then(|base| {
+            let mut candidate = base.clone();
+            let mut suffix = 2u32;
+            loop {
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(file) => return Some(file),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let mut name = base.clone().into_os_string();
+                        name.push(format!(".{suffix}"));
+                        candidate = PathBuf::from(name);
+                        suffix = suffix.saturating_add(1);
+                        if suffix > 10_000 {
+                            return None;
+                        }
+                    }
+                    Err(_) => return None,
+                }
+            }
+        });
         loop {
             let n: usize = {
                 let mut guard = self.stream_take()?;
@@ -4360,6 +4485,8 @@ mod tests {
             in_transaction: false,
             transaction_failed: false,
             export_file: None,
+            export_created_path: None,
+            external_state: ExternalTransferState::deny_all(),
             import_source: None,
             command_deadline: None,
             protocol_sync_required: false,

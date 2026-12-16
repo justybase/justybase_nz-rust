@@ -214,6 +214,7 @@ pub fn normalize_client_type(value: i16) -> i16 {
 pub use types::exact_numeric::NzNumeric;
 
 pub mod external;
+mod external_sql;
 pub use external::ExternalFilePolicy;
 
 pub use types::temporal::{NzDate, NzInterval, NzTime, NzTimestamp, NzTimetz};

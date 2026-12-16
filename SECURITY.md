@@ -13,8 +13,9 @@ them.
 
 | Version | Status |
 | --- | --- |
-| `1.0.0` | Current stable release; security fixes are released as `1.0.x` patches |
-| `1.0.0-rc.3` and earlier prereleases | Superseded by `1.0.0`; upgrade to the current stable release |
+| `1.1.0` | Current stable release; security fixes are released as `1.1.x` patches |
+| `1.0.0` | Superseded by `1.1.0`; upgrade to the current stable release |
+| `1.0.0-rc.3` and earlier prereleases | Superseded by `1.1.0`; upgrade to the current stable release |
 | `0.x` | Unsupported |
 
 Security fixes are documented in `CHANGELOG.md` and published as new patch

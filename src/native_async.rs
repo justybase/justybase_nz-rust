@@ -26,6 +26,7 @@ use crate::error::{
     parse_backend_error_fields, parse_notice_message, validate_protocol_length, NzDatabaseError,
     NzError, NzResult,
 };
+use crate::external_sql::{refusal_error, ExternalTransferState};
 use crate::handshake_common;
 use crate::messages::{code, parse_command_complete_rows};
 use crate::params::SqlTemplate;
@@ -35,6 +36,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use futures_core::Stream;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1569,7 +1571,8 @@ async fn run_connection(
                 reusable
             }
         };
-        session.export_file.take();
+        session.cleanup_pending_export().await;
+        session.external_state = ExternalTransferState::deny_all();
         session.import_source.take();
         control.active.store(0, Ordering::Release);
         if !reusable {
@@ -1595,6 +1598,8 @@ struct AsyncSession {
     backend_process_id: i32,
     backend_secret_key: i32,
     export_file: Option<File>,
+    export_created_path: Option<PathBuf>,
+    external_state: ExternalTransferState,
     import_source: Option<(String, crate::connection::ImportSource)>,
     transaction: bool,
     /// An error aborted the explicit block: Netezza ignores later statements
@@ -1603,6 +1608,21 @@ struct AsyncSession {
     /// Set when the last statement failed only because a value could not be
     /// decoded: the response was fully consumed, so the session is reusable.
     decode_error_synced: bool,
+}
+
+impl Drop for AsyncSession {
+    fn drop(&mut self) {
+        // Best-effort fallback when the task is dropped without running the
+        // async close path. Normal lifecycle paths already cleaned up.
+        self.export_file.take();
+        if let Some(path) = self.export_created_path.take() {
+            if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+                if !metadata.file_type().is_symlink() && !metadata.is_dir() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
 }
 
 impl AsyncSession {
@@ -1626,6 +1646,8 @@ impl AsyncSession {
             backend_process_id: 0,
             backend_secret_key: 0,
             export_file: None,
+            export_created_path: None,
+            external_state: ExternalTransferState::deny_all(),
             import_source: None,
             transaction: false,
             transaction_failed: false,
@@ -1666,7 +1688,27 @@ impl AsyncSession {
         }
     }
 
+    async fn cleanup_pending_export(&mut self) {
+        if let Some(file) = self.export_file.take() {
+            let _ = file.into_std().await;
+        }
+        if let Some(path) = self.export_created_path.take() {
+            if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+                if !metadata.file_type().is_symlink() && !metadata.is_dir() {
+                    let _ = tokio::fs::remove_file(&path).await;
+                }
+            }
+        }
+    }
+
+    async fn finish_external_statement(&mut self) {
+        self.cleanup_pending_export().await;
+        self.external_state = ExternalTransferState::deny_all();
+    }
+
     async fn close(&mut self) -> NzResult<()> {
+        self.cleanup_pending_export().await;
+        self.external_state = ExternalTransferState::deny_all();
         if let Some(mut stream) = self.stream.take() {
             stream.shutdown().await.map_err(NzError::Io)
         } else {
@@ -1825,6 +1867,8 @@ impl AsyncSession {
         sql: &str,
         row_policy: RowPolicy,
     ) -> NzResult<ParsedQueryResult> {
+        self.cleanup_pending_export().await;
+        self.external_state = ExternalTransferState::begin(sql);
         self.command_number = (self.command_number % 100_000) + 1;
         let mut packet = Vec::with_capacity(sql.len() + 6);
         packet.push(b'P');
@@ -1846,6 +1890,8 @@ impl AsyncSession {
         batch: Option<&BatchSender>,
         notices: &Arc<Mutex<NoticeHistory>>,
     ) -> NzResult<()> {
+        self.cleanup_pending_export().await;
+        self.external_state = ExternalTransferState::begin(sql);
         self.command_number = (self.command_number % 100_000) + 1;
         let mut packet = Vec::with_capacity(sql.len() + 6);
         packet.push(b'P');
@@ -2017,6 +2063,7 @@ impl AsyncSession {
                 }
                 b'x' => {
                     self.skip_bytes(4).await?;
+                    self.cleanup_pending_export().await;
                     continue;
                 }
                 b'e' => {
@@ -2320,6 +2367,7 @@ impl AsyncSession {
                         &mut started,
                     )
                     .await;
+                    self.finish_external_statement().await;
                     if let Some(error) = error {
                         return Err(error);
                     }
@@ -2385,26 +2433,58 @@ impl AsyncSession {
         }
         let name = self.read_bytes(length).await?;
         let filename = crate::external::decode_filename(&name)?;
-        let opened = match self
+        let unload_open = self.export_file.is_some();
+        self.external_state
+            .require_unload_path(&filename, unload_open)?;
+        let resolved = match self
             .config
             .external_files
             .resolve(std::path::Path::new(&filename))
         {
-            Ok(path) => File::create(path).await,
-            Err(error) => Err(error),
+            Ok(path) => path,
+            Err(_) => {
+                self.write_raw(&1i32.to_be_bytes()).await?;
+                return Ok(());
+            }
         };
-        match opened {
+        let existed = std::fs::symlink_metadata(&resolved).is_ok();
+        if std::fs::symlink_metadata(&resolved)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            self.write_raw(&1i32.to_be_bytes()).await?;
+            return Ok(());
+        }
+        match File::create(&resolved).await {
             Ok(file) => {
                 self.export_file = Some(file);
-                self.write_raw(&[0, 0, 0, 0]).await
+                self.export_created_path = if existed { None } else { Some(resolved) };
+                if let Err(error) = self.write_raw(&[0, 0, 0, 0]).await {
+                    self.cleanup_pending_export().await;
+                    return Err(error);
+                }
+                Ok(())
             }
             Err(_) => self.write_raw(&1i32.to_be_bytes()).await,
         }
     }
 
     async fn handle_export_data(&mut self) -> NzResult<()> {
+        if self.export_file.is_none() {
+            return Err(refusal_error(
+                "an unload data block arrived without a matching unload request",
+            ));
+        }
         self.skip_bytes(4).await?;
         self.skip_bytes(4).await?;
+        let result = self.consume_export_stream().await;
+        if result.is_err() {
+            self.cleanup_pending_export().await;
+        }
+        result
+    }
+
+    async fn consume_export_stream(&mut self) -> NzResult<()> {
         loop {
             match self.read_i32().await? {
                 1 => {
@@ -2414,29 +2494,39 @@ impl AsyncSession {
                         true,
                     )? as usize;
                     let chunk = self.read_bytes(length).await?;
-                    if let Some(file) = self.export_file.as_mut() {
-                        file.write_all(&chunk).await.map_err(NzError::Io)?;
+                    let write_result = match self.export_file.as_mut() {
+                        Some(file) => file.write_all(&chunk).await.map_err(NzError::Io),
+                        None => Ok(()),
+                    };
+                    if let Err(error) = write_result {
+                        self.cleanup_pending_export().await;
+                        return Err(error);
                     }
                 }
                 3 => {
-                    if let Some(mut file) = self.export_file.take() {
-                        file.flush().await.map_err(NzError::Io)?;
+                    let flush_result = match self.export_file.take() {
+                        Some(mut file) => file.flush().await.map_err(NzError::Io),
+                        None => Ok(()),
+                    };
+                    match flush_result {
+                        Ok(()) => {
+                            self.export_created_path = None;
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            self.cleanup_pending_export().await;
+                            return Err(error);
+                        }
                     }
-                    return Ok(());
                 }
                 2 => {
-                    let length =
-                        u16::from_be_bytes(self.read_bytes(2).await?.as_ref().try_into().map_err(
-                            |_| NzError::Protocol("truncated external-table error length".into()),
-                        )?) as usize;
-                    if length > 0 {
-                        let _ = self.read_bytes(length).await?;
-                    }
-                    self.export_file.take();
+                    self.read_short_payload("externalTableErrorMessage").await?;
+                    self.read_short_payload("externalTableErrorObject").await?;
+                    self.cleanup_pending_export().await;
                     return Ok(());
                 }
                 _ => {
-                    self.export_file.take();
+                    self.cleanup_pending_export().await;
                     return Ok(());
                 }
             }
@@ -2459,6 +2549,7 @@ impl AsyncSession {
             }
         }
         let filename = crate::external::decode_filename(&name)?;
+        self.external_state.require_load_path(&filename)?;
         let _host_version = self.read_i32().await?;
         self.write_raw(&1i32.to_be_bytes()).await?;
         let _format = self.read_i32().await?;
@@ -2535,6 +2626,11 @@ impl AsyncSession {
     }
 
     async fn handle_ext_log(&mut self) -> NzResult<()> {
+        if !self.external_state.allows_transfer() {
+            return Err(refusal_error(
+                "the current statement did not name an EXTERNAL table with REMOTESOURCE",
+            ));
+        }
         self.skip_bytes(4).await?;
         let length = validate_protocol_length(
             self.read_i32().await?,
@@ -2562,18 +2658,54 @@ impl AsyncSession {
             }
         }
         let log_type = self.read_i32().await?;
-        let extension = match log_type {
-            1 => ".nzlog",
-            2 => ".nzbad",
-            3 => ".nzstats",
-            _ => ".log",
-        };
         let directory = crate::external::decode_filename(&directory)?;
         let name = crate::external::decode_filename(&name)?;
-        let path = std::path::Path::new(&directory).join(format!("{name}{extension}"));
-        let mut file = match self.config.external_files.resolve(&path) {
-            Ok(path) => File::create(path).await.ok(),
-            Err(_) => None,
+        if !self.external_state.has_declared_log_directory() {
+            // No LOGDIR was declared by the user: drain and ignore the
+            // server's log file without writing anything locally or faulting.
+            return self.drain_ext_log_payload().await;
+        }
+        self.external_state.require_log_directory(&directory)?;
+        if !crate::external::valid_log_file_name(&name) {
+            return Err(refusal_error(
+                "the server supplied an invalid external-table log file name",
+            ));
+        }
+        let extension = crate::external::log_extension(log_type)
+            .ok_or_else(|| refusal_error(format!("unknown external-table log type {log_type}")))?;
+        self.external_state.claim_log_transfer(&name, log_type)?;
+
+        let base = self
+            .config
+            .external_files
+            .log_target(&directory, &format!("{name}{extension}"))
+            .and_then(|candidate| self.config.external_files.resolve(&candidate).ok());
+        let mut file = match base {
+            Some(base) => {
+                let mut candidate = base.clone();
+                let mut suffix = 2u32;
+                loop {
+                    match tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&candidate)
+                        .await
+                    {
+                        Ok(file) => break Some(file),
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let mut candidate_name = base.clone().into_os_string();
+                            candidate_name.push(format!(".{suffix}"));
+                            candidate = PathBuf::from(candidate_name);
+                            suffix = suffix.saturating_add(1);
+                            if suffix > 10_000 {
+                                break None;
+                            }
+                        }
+                        Err(_) => break None,
+                    }
+                }
+            }
+            None => None,
         };
         loop {
             let length =
@@ -2584,11 +2716,11 @@ impl AsyncSession {
             }
             let chunk = self.read_bytes(length).await?;
             if let Some(file) = file.as_mut() {
-                file.write_all(&chunk).await.map_err(NzError::Io)?;
+                let _ = file.write_all(&chunk).await;
             }
         }
         if let Some(mut file) = file {
-            file.flush().await.map_err(NzError::Io)?;
+            let _ = file.flush().await;
         }
         Ok(())
     }
@@ -2790,6 +2922,28 @@ impl AsyncSession {
         validate_protocol_length(len as i32, "asyncPayload", true)?;
         self.fill(len).await?;
         Ok(self.buffer.split_to(len).freeze())
+    }
+
+    async fn read_short_payload(&mut self, field: &str) -> NzResult<()> {
+        let raw = self.read_bytes(2).await?;
+        let len = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+        let len = validate_protocol_length(len as i32, field, true)? as usize;
+        if len > 0 {
+            let _ = self.read_bytes(len).await?;
+        }
+        Ok(())
+    }
+
+    async fn drain_ext_log_payload(&mut self) -> NzResult<()> {
+        loop {
+            let len =
+                validate_protocol_length(self.read_i32().await?, "externalTableLogChunk", true)?
+                    as usize;
+            if len == 0 {
+                return Ok(());
+            }
+            let _ = self.read_bytes(len).await?;
+        }
     }
 
     /// Read a frame payload directly into a caller-owned buffer, avoiding the

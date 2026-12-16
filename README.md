@@ -12,7 +12,7 @@ Pure Rust client driver for IBM Netezza and PureData System for Analytics.
 </p>
 
 > [!NOTE]
-> **Stable `1.0.0` release.** The public API is frozen for the `1.0` series
+> **Stable `1.1.0` release.** The public API is frozen for the `1.x` series
 > under semantic versioning and the driver is validated against a real
 > appliance. Validate it against your Netezza environment before using it in
 > production, and see [COMPATIBILITY.md](COMPATIBILITY.md) for the supported
@@ -168,7 +168,7 @@ import legacy items from `nz_rust::compat`; the modern default API is
 `Client`, `blocking::Client`, `Pool` and `blocking::Pool`.
 
 ```toml
-nz_rust = { version = "1.0.0", features = ["compat"] }
+nz_rust = { version = "1.1.0", features = ["compat"] }
 ```
 
 For example, change `use nz_rust::NzConnection` to
@@ -184,7 +184,7 @@ Add the crate from crates.io with:
 
 ```toml
 [dependencies]
-nz_rust = "1.0.0"
+nz_rust = "1.1.0"
 ```
 
 When using the workspace checkout:
@@ -198,7 +198,7 @@ TLS support is opt-in:
 
 ```toml
 [dependencies]
-nz_rust = { version = "1.0.0", features = ["ssl"] }
+nz_rust = { version = "1.1.0", features = ["ssl"] }
 ```
 
 The default build has no TLS dependency. The `ssl` feature enables Rustls and
@@ -581,6 +581,18 @@ register_async_import_reader for Tokio AsyncRead sources. Files and readers
 are read in bounded chunks, so large imports do not need to reside in memory.
 Typed extraction supports rust_decimal::Decimal. Enable the optional chrono
 feature for NaiveDate, NaiveTime, NaiveDateTime and NzTimeTz.
+
+Server-requested transfers are checked against the fully parsed SQL statement
+just sent: load/unload direction must match the construct (`FROM EXTERNAL`
+versus `CREATE EXTERNAL TABLE`), each declared path may transfer once, and
+unload data is accepted only for an open declared target. Log transfers without
+a declared `LOGDIR` are drained and ignored; a declared `LOGDIR` must match
+the server-named directory. Log file names must be simple, log types `1`/`2`/`3`
+map to `.nzlog`/`.nzbad`/`.nzstats`, at most three distinct files are accepted
+per statement, and existing logs are preserved with `.2`/`.3` suffixes. An
+unload opened but never filled is closed and its newly created file removed at
+statement end, error, cancel and connection close. Refusals return
+`NzError::Protocol` and retire the connection.
 
 ## Errors and connection lifecycle
 
